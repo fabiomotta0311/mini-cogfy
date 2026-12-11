@@ -17,7 +17,10 @@ export function retrieval(opts: { maxCount: number; minSimilarity: number; engin
       const found = await retriever.search(query, opts);
 
       if (found.length) {
-        const ctxText = found.map((f) => `P: ${f.question}\nR: ${f.answer}`).join('\n\n');
+        // Texto da base também é conteúdo não confiável (alguém pode ter plantado uma ordem lá).
+        const filters = (ctx.state.untrustedFilters as ((c: string, s: string) => string)[] | undefined) ?? [];
+        const clean = (t: string) => filters.reduce((acc, f) => f(acc, 'base RAG'), t);
+        const ctxText = found.map((f) => `P: ${f.question}\nR: ${clean(f.answer)}`).join('\n\n');
         ctx.systemPrompt += `\n\nUse estas informações da base, se ajudarem:\n${ctxText}`;
       }
       step.input = { busca: query, embedder: ctx.services.embedder.name, ...opts };

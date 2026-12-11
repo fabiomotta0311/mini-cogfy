@@ -10,6 +10,7 @@ const LINKS = [
   { to: '/custos', label: 'Custos e jobs', hint: 'tokens e fila' },
   { to: '/tabelas', label: 'Tabelas', hint: 'Cogfy Tables' },
   { to: '/conexoes', label: 'Conexões', hint: 'chaves e créditos' },
+  { to: '/seguranca', label: 'Segurança', hint: 'guardrails e ataques' },
 ];
 
 export function Layout() {

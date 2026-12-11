@@ -6,6 +6,19 @@ import { z } from 'zod';
 
 const toolName = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/, 'até 64 letras, números, _ ou -');
 
+// "Guardrails": proteção em código (injeção, vazamento de prompt, escopo, dados pessoais).
+export const GuardrailsPlugin = z.object({
+  type: z.literal('guardrails'),
+  mode: z.enum(['enforce', 'audit']).default('enforce'),
+  injection: z.boolean().default(true),
+  promptLeak: z.boolean().default(true),
+  pii: z.boolean().default(true),
+  // Barra "responda apenas com X" mesmo sem tentativa anterior na conversa.
+  blockDictatedOutput: z.boolean().default(false),
+  forbiddenTopics: z.array(z.object({ name: z.string(), pattern: z.string() })).default([]),
+  fallback: z.string().default('Desculpe, não posso ajudar com isso. Posso ajudar com horários, endereço, convênios e agendamentos.'),
+});
+
 export const PluginSchema = z.discriminatedUnion('type', [
   // Resposta fixa sem modelo (ex.: "/help").
   z.object({ type: z.literal('reply'), trigger: z.string(), text: z.string() }),
@@ -59,6 +72,7 @@ export const PluginSchema = z.discriminatedUnion('type', [
     text: z.string(),
     templateName: z.string().default('retomar_conversa'),
   }),
+  GuardrailsPlugin,
 ]);
 
 export const AssistantSchema = z.object({

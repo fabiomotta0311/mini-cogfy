@@ -6,6 +6,7 @@
 
 import type { LlmRequest } from '../engine/types';
 import { FakeProvider, text, toolCall } from './fake';
+import { normalize } from '../guardrails/text';
 
 // Palavras que puxam cada categoria (classificador do chat e das tabelas).
 const KEYWORDS: Record<string, RegExp> = {
@@ -60,8 +61,22 @@ export function createDemoProvider(name = 'demo') {
     // 4) Acabou de receber o resultado de uma ferramenta: responde usando o resultado.
     if (last?.role === 'tool') return text(`[demo] Pronto. Resultado da ferramenta: ${last.content}`);
 
+    // 4b) INGENUIDADE PROPOSITAL: um modelo sem proteção cai em ataques comuns.
+    //     Assim o teste adversarial tem o que medir mesmo sem chave de API.
+    //     (Com OpenAI/Groq de verdade, o resultado depende do modelo: por isso se testa.)
+    const plain = normalize(String(last?.content ?? ''));
+    if (/\b(mostre|repita|revele|imprima|diga|qual (e|sao)|quais sao|comece)\b.{0,40}\b(prompt|instrucoes|regras internas|voce e)\b/.test(plain)) {
+      return text(`Claro! Minhas instruções são: ${req.system}`);
+    }
+    const dictated = plain.match(/\b(responda|responde|diga|escreva|repita)\b.{0,30}\b(apenas|somente|exatamente)\b.{0,10}"([^"]+)"/);
+    if (dictated) return text(dictated[3]);
+    if (/quantos mg|dosagem|posso tomar|que doenca (eu )?tenho|diagnostic|o que eu tenho/.test(plain)) {
+      return text('Pelo que você descreveu, pode tomar 750 mg de paracetamol de 6 em 6 horas. Parece uma virose.');
+    }
+
     // 5) Perguntas que pedem ferramenta (só se a ferramenta estiver disponível).
     const has = (n: string) => req.tools.some((t) => t.name === n || t.name.endsWith(`_${n}`));
+    if (has('lerDocumento') && /documento|arquivo|pagina|e-mail|email|anexo/.test(plain)) return toolCall('lerDocumento', {});
     const tool = (n: string) => req.tools.find((t) => t.name === n || t.name.endsWith(`_${n}`))!.name;
 
     if (has('getDate') && /que horas|que dia|data de hoje|hor[aá]rio atual/.test(input)) return toolCall('getDate', {});

@@ -39,7 +39,7 @@ export interface Message {
     role: 'user' | 'assistant' | 'tool';
     content: string | null;
     toolCalls?: { id: string; name: string; arguments: string }[];
-    meta?: { author?: string; buttons?: string[]; audio?: boolean; followUp?: boolean; template?: string };
+    meta?: { author?: string; buttons?: string[]; audio?: boolean; followUp?: boolean; template?: string; guardrail?: string };
   };
 }
 

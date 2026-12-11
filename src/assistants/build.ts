@@ -25,6 +25,7 @@ import { mcpTools } from '../plugins/mcp';
 export interface RuntimeDeps {
   providers: ProviderRegistry;
   loadConfig: (assistantId: string) => Promise<AssistantConfig | null>;
+  extraTools?: Tool[];
 }
 
 export class AssistantRuntime {
@@ -76,6 +77,10 @@ export class AssistantRuntime {
       list.push(mw.reply({ name: `reply(${r.trigger})`, when: (ctx) => ctx.input.trim().toLowerCase() === r.trigger.toLowerCase(), text: r.text }));
     }
 
+    // Guardrails logo depois do /help (que fica livre) e antes de qualquer contexto ou modelo.
+    const guard = plugin('guardrails');
+    if (guard) list.push(mw.guardrails({ ...guard, instructions: config.instructions }));
+
     list.push(mw.instructions({ mode: 'override', text: config.instructions }));
     if (plugin('contact')) {
       list.push(mw.instructions({
@@ -108,6 +113,7 @@ export class AssistantRuntime {
     const assign = plugin('assignConversation');
     if (assign) tools.push(assignToQueue(assign.queue));
     for (const h of all('httpRequest')) tools.push(httpRequestTool(h));
+    tools.push(...(this.deps.extraTools ?? [])); // ex.: a ferramenta-isca do teste adversarial
     for (const m of all('mcp')) {
       try {
         tools.push(...(await mcpTools(m)));

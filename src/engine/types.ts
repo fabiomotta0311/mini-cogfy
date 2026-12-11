@@ -24,6 +24,7 @@ export interface MessageMeta {
   audio?: boolean; // o usuário mandou áudio
   followUp?: boolean; // mensagem automática de follow-up
   template?: string; // enviada como template (fora da janela de 24 h)
+  guardrail?: string; // resposta padrão dada por um guardrail (módulo:regra)
 }
 
 export type ChatMessage = (

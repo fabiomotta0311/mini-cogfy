@@ -11,6 +11,7 @@ import { InboxPage } from './pages/Inbox';
 import { UsagePage } from './pages/Usage';
 import { TablesPage } from './pages/Tables';
 import { ConnectionsPage } from './pages/Connections';
+import { SecurityPage } from './pages/Security';
 
 const router = createBrowserRouter([
   {
@@ -22,6 +23,7 @@ const router = createBrowserRouter([
       { path: '/custos', element: <UsagePage /> },
       { path: '/tabelas', element: <TablesPage /> },
       { path: '/conexoes', element: <ConnectionsPage /> },
+      { path: '/seguranca', element: <SecurityPage /> },
     ],
   },
 ]);

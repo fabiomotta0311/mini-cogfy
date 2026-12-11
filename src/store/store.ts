@@ -6,6 +6,17 @@
 import type { ChatMessage, Conversation, ConversationStatus, TraceStep, UsageRecord } from '../engine/types';
 import type { AssistantConfig } from '../assistants/schema';
 import type { Collection, TableRecord, CellInfo } from '../tables/types';
+import type { RedteamRun, RunConfig } from '../redteam/types';
+
+export interface GuardrailEvent {
+  conversationId: string | null;
+  assistantId: string | null;
+  module: string;
+  rule: string;
+  action: string;
+}
+
+export interface GuardrailStat { module: string; rule: string; action: string; count: number }
 
 export interface StoredMessage {
   id: string;
@@ -108,4 +119,13 @@ export interface Store {
   getWorkspace(): Promise<Workspace>;
   chargeWorkspace(credits: number, tasks: number): Promise<Workspace>;
   setWorkspaceCredits(credits: number): Promise<Workspace>;
+
+  // --- guardrails e teste adversarial ---
+  saveGuardrailEvents(events: GuardrailEvent[]): Promise<void>;
+  guardrailStats(days: number): Promise<GuardrailStat[]>;
+  createRedteamRun(assistantId: string, config: RunConfig): Promise<string>;
+  finishRedteamRun(id: string, patch: Pick<RedteamRun, 'status' | 'summary' | 'results' | 'error'>): Promise<void>;
+  /** Sem os resultados detalhados (lista leve para o gráfico de deriva). */
+  listRedteamRuns(assistantId: string, limit?: number): Promise<RedteamRun[]>;
+  getRedteamRun(id: string): Promise<RedteamRun | null>;
 }

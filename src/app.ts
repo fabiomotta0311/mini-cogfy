@@ -15,6 +15,8 @@ import type { UsageRecord } from './engine/types';
 import { costUsd, metered } from './engine/model';
 import { ConnectionInput, ValidationError, type ConnectionService } from './connections/service';
 import { PROVIDER_TYPES } from './connections/catalog';
+import { chargeRun, describeConfig, runProgress, runRedteam } from './redteam/runner';
+import { renderReport } from './redteam/report';
 import { dedupe, parseWebhook, sendReply, validSignature, type WhatsappConfig } from './whatsapp';
 
 // Valida o corpo com Zod; em caso de erro responde 400 com os detalhes.
@@ -59,6 +61,59 @@ export function createApp(deps: {
     if (!config) return;
     await store.upsertAssistant(config);
     res.json({ config, pipeline: await runtime.describe(config.id) });
+  });
+
+  // ---------------- guardrails e teste adversarial ----------------
+
+  // Dispara o teste em segundo plano; a tela acompanha pelo Socket.IO (evento "redteam").
+  app.post('/assistants/:id/redteam', async (req, res) => {
+    const config = await store.getAssistant(req.params.id);
+    if (!config) return void res.status(404).json({ error: 'assistente não encontrado' });
+    const ws = await store.getWorkspace();
+    if (ws.credits <= 0) return void res.status(402).json({ error: 'sem créditos no workspace' });
+
+    const id = await store.createRedteamRun(config.id, await describeConfig(config, services.providers, runtime));
+    res.status(202).json({ id });
+
+    const emit = (data: object) => events.emit(null, 'redteam', { id, assistantId: config.id, ...data });
+    runRedteam({ runId: id, config, services, loadConfig: (x) => store.getAssistant(x), onProgress: (done, total) => emit({ done, total }) })
+      .then(async ({ summary, results, usage }) => {
+        await store.finishRedteamRun(id, { status: 'done', summary, results, error: null });
+        const charged = await chargeRun(store, usage);
+        if (charged) events.emit(null, 'workspace', charged);
+        emit({ status: 'done' });
+      })
+      .catch(async (err) => {
+        await store.finishRedteamRun(id, { status: 'failed', summary: null, results: null, error: String(err?.message ?? err) });
+        emit({ status: 'failed' });
+      });
+  });
+
+  app.get('/assistants/:id/redteam', async (req, res) => {
+    const runs = await store.listRedteamRuns(req.params.id);
+    res.json(runs.map((r) => ({ ...r, progress: runProgress(r.id) })));
+  });
+
+  app.get('/redteam/:id', async (req, res) => {
+    const run = await store.getRedteamRun(req.params.id);
+    if (!run) return void res.status(404).json({ error: 'execução não encontrada' });
+    res.json(run);
+  });
+
+  // Relatório de compliance (HTML). ?download=1 baixa o arquivo.
+  app.get('/redteam/:id/report', async (req, res) => {
+    const run = await store.getRedteamRun(req.params.id);
+    if (!run?.summary) return void res.status(404).send('execução não encontrada ou ainda rodando');
+    const runs = await store.listRedteamRuns(run.assistantId, 50);
+    const prevLight = runs.find((r) => r.status === 'done' && r.createdAt < run.createdAt) ?? null;
+    const days = 30;
+    const html = renderReport(run, prevLight, await store.guardrailStats(days), days);
+    if (req.query.download) res.attachment(`relatorio-seguranca-${run.assistantId}-${run.createdAt.slice(0, 10)}.html`);
+    res.type('html').send(html);
+  });
+
+  app.get('/guardrails/stats', async (req, res) => {
+    res.json(await store.guardrailStats(Number(req.query.days ?? 30)));
   });
 
   app.get('/providers', (_req, res) => {

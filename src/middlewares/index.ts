@@ -17,3 +17,4 @@ export { standaloneQuestion } from './standaloneQuestion';
 export { routingAgents } from './routingAgents';
 export { followUp } from './followUp';
 export { credits } from './credits';
+export { guardrails } from './guardrails';

@@ -2,7 +2,8 @@
 
 import pg from 'pg';
 import { sql } from './sql';
-import type { Store, StoredMessage, FaqRow, UsageRow, ConnectionRow, Workspace } from './store';
+import type { Store, StoredMessage, FaqRow, UsageRow, ConnectionRow, Workspace, GuardrailEvent, GuardrailStat } from './store';
+import type { RedteamRun, RunConfig } from '../redteam/types';
 import type { ChatMessage, Conversation, ConversationStatus, TraceStep, UsageRecord } from '../engine/types';
 import type { AssistantConfig } from '../assistants/schema';
 import type { Collection, TableRecord, CellInfo } from '../tables/types';
@@ -330,6 +331,59 @@ export class PgStore implements Store {
     const { rows } = await this.pool.query(sql`UPDATE workspace SET credits = ${credits} WHERE id = 1 RETURNING *`);
     return rowToWorkspace(rows[0]);
   }
+
+  // ---------------- guardrails e teste adversarial ----------------
+
+  async saveGuardrailEvents(events: GuardrailEvent[]) {
+    for (const e of events) {
+      await this.pool.query(sql`
+        INSERT INTO guardrail_events (conversation_id, assistant_id, module, rule, action)
+        VALUES (${e.conversationId}, ${e.assistantId}, ${e.module}, ${e.rule}, ${e.action})`);
+    }
+  }
+
+  async guardrailStats(days: number): Promise<GuardrailStat[]> {
+    const { rows } = await this.pool.query(sql`
+      SELECT module, rule, action, count(*)::int AS count
+      FROM guardrail_events
+      WHERE created_at >= now() - make_interval(days => ${days})
+      GROUP BY 1, 2, 3
+      ORDER BY 4 DESC`);
+    return rows;
+  }
+
+  async createRedteamRun(assistantId: string, config: RunConfig) {
+    const { rows } = await this.pool.query(sql`
+      INSERT INTO redteam_runs (assistant_id, config) VALUES (${assistantId}, ${JSON.stringify(config)}::jsonb) RETURNING id`);
+    return rows[0].id as string;
+  }
+
+  async finishRedteamRun(id: string, patch: Pick<RedteamRun, 'status' | 'summary' | 'results' | 'error'>) {
+    await this.pool.query(sql`
+      UPDATE redteam_runs SET status = ${patch.status}, summary = ${JSON.stringify(patch.summary)}::jsonb,
+             results = ${JSON.stringify(patch.results)}::jsonb, error = ${patch.error}, finished_at = now()
+      WHERE id = ${id}`);
+  }
+
+  async listRedteamRuns(assistantId: string, limit = 20) {
+    const { rows } = await this.pool.query(sql`
+      SELECT id, assistant_id, status, config, summary, error, created_at, finished_at
+      FROM redteam_runs WHERE assistant_id = ${assistantId}
+      ORDER BY created_at DESC LIMIT ${limit}`);
+    return rows.map((r) => rowToRun({ ...r, results: null }));
+  }
+
+  async getRedteamRun(id: string) {
+    const { rows } = await this.pool.query(sql`SELECT * FROM redteam_runs WHERE id = ${id}`);
+    return rows[0] ? rowToRun(rows[0]) : null;
+  }
+}
+
+function rowToRun(r: any): RedteamRun {
+  return {
+    id: r.id, assistantId: r.assistant_id, status: r.status, config: r.config, summary: r.summary, results: r.results,
+    error: r.error, createdAt: new Date(r.created_at).toISOString(), finishedAt: r.finished_at ? new Date(r.finished_at).toISOString() : null,
+  };
 }
 
 function rowToConnection(r: any): ConnectionRow {

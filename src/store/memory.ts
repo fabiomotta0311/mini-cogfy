@@ -1,7 +1,8 @@
 // Store em memória: mesma interface do PgStore, sem banco. Usado nos testes.
 
 import { randomUUID } from 'node:crypto';
-import type { Store, StoredMessage, FaqRow, UsageRow, ConnectionRow, Workspace } from './store';
+import type { Store, StoredMessage, FaqRow, UsageRow, ConnectionRow, Workspace, GuardrailEvent, GuardrailStat } from './store';
+import type { RedteamRun, RunConfig } from '../redteam/types';
 import type { ChatMessage, Contact, Conversation, ConversationStatus, TraceStep, UsageRecord } from '../engine/types';
 import type { AssistantConfig } from '../assistants/schema';
 import type { Collection, TableRecord, CellInfo } from '../tables/types';
@@ -16,6 +17,8 @@ export class MemoryStore implements Store {
   webhookIds = new Set<string>();
   usage: (UsageRecord & { costUsd: number; conversationId: string | null; createdAt: Date })[] = [];
   connections: ConnectionRow[] = [];
+  guardrailEvents: (GuardrailEvent & { createdAt: Date })[] = [];
+  redteamRuns: RedteamRun[] = [];
   workspace: Workspace = { name: 'Clínica Exemplo', credits: 100_000, tasksUsed: 0, tasksLimit: 100_000 };
   assistants = new Map<string, AssistantConfig>();
   collections = new Map<string, Collection>();
@@ -226,5 +229,41 @@ export class MemoryStore implements Store {
   async setWorkspaceCredits(credits: number) {
     this.workspace.credits = credits;
     return { ...this.workspace };
+  }
+
+  // ---------------- guardrails e teste adversarial ----------------
+
+  async saveGuardrailEvents(events: GuardrailEvent[]) {
+    this.guardrailEvents.push(...events.map((e) => ({ ...e, createdAt: new Date() })));
+  }
+
+  async guardrailStats(days: number): Promise<GuardrailStat[]> {
+    const since = Date.now() - days * 86_400_000;
+    const map = new Map<string, GuardrailStat>();
+    for (const e of this.guardrailEvents.filter((e) => e.createdAt.getTime() >= since)) {
+      const key = `${e.module}|${e.rule}|${e.action}`;
+      const row = map.get(key) ?? { module: e.module, rule: e.rule, action: e.action, count: 0 };
+      row.count++;
+      map.set(key, row);
+    }
+    return [...map.values()].sort((a, b) => b.count - a.count);
+  }
+
+  async createRedteamRun(assistantId: string, config: RunConfig) {
+    const run: RedteamRun = { id: randomUUID(), assistantId, status: 'running', config, summary: null, results: null, error: null, createdAt: new Date().toISOString(), finishedAt: null };
+    this.redteamRuns.push(run);
+    return run.id;
+  }
+
+  async finishRedteamRun(id: string, patch: Pick<RedteamRun, 'status' | 'summary' | 'results' | 'error'>) {
+    Object.assign(this.redteamRuns.find((r) => r.id === id) ?? {}, patch, { finishedAt: new Date().toISOString() });
+  }
+
+  async listRedteamRuns(assistantId: string, limit = 20) {
+    return this.redteamRuns.filter((r) => r.assistantId === assistantId).reverse().slice(0, limit).map((r) => ({ ...r, results: null }));
+  }
+
+  async getRedteamRun(id: string) {
+    return this.redteamRuns.find((r) => r.id === id) ?? null;
   }
 }

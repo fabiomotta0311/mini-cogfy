@@ -67,6 +67,7 @@ export function MessageList(props: {
             <div className={`max-w-[80%] rounded-2xl rounded-bl-sm px-3 py-2 text-sm shadow-sm ${human ? 'bg-sky-100' : 'bg-white'}`}>
               {human && <div className="text-[11px] font-medium text-sky-700 mb-0.5">Atendente</div>}
               {msg.meta?.followUp && <div className="text-[11px] font-medium text-violet-700 mb-0.5">Follow-up automático{msg.meta.template ? ' (template)' : ''}</div>}
+              {msg.meta?.guardrail && <div className="text-[11px] font-medium text-rose-700 mb-0.5">🛡️ barrado pelo guardrail ({msg.meta.guardrail})</div>}
               <div className="whitespace-pre-wrap">{msg.content}</div>
               {msg.meta?.buttons && (
                 <div className="mt-2 flex flex-wrap gap-1">

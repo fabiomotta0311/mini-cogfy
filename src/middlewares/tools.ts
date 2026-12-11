@@ -40,7 +40,12 @@ export function tools(list: Tool[], opts: { maxRounds?: number } = {}): Middlewa
             // O erro volta para o modelo como resultado: ele pode se corrigir.
             result = { erro: err instanceof Error ? err.message : String(err) };
           }
-          ctx.newMessages.push({ role: 'tool', toolCallId: call.id, content: JSON.stringify(result) });
+          // Resultado de ferramenta é conteúdo NÃO confiável: os guardrails (se ligados) filtram aqui.
+          let content = JSON.stringify(result);
+          for (const filter of (ctx.state.untrustedFilters as ((c: string, s: string) => string)[] | undefined) ?? []) {
+            content = filter(content, `ferramenta ${call.name}`);
+          }
+          ctx.newMessages.push({ role: 'tool', toolCallId: call.id, content });
           executed.push({ ferramenta: call.name, argumentos: call.arguments, resultado: result });
         }
 

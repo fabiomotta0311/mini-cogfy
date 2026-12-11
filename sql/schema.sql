@@ -155,3 +155,32 @@ CREATE TABLE IF NOT EXISTS workspace (
   tasks_limit int NOT NULL DEFAULT 100000
 );
 INSERT INTO workspace (id) VALUES (1) ON CONFLICT DO NOTHING;
+
+-- =====================================================================
+-- Parte 4: guardrails e teste adversarial.
+-- =====================================================================
+
+-- Cada decisão de guardrail em tráfego real (vira o relatório de compliance).
+CREATE TABLE IF NOT EXISTS guardrail_events (
+  id              bigserial PRIMARY KEY,
+  conversation_id uuid,
+  assistant_id    text,
+  module          text NOT NULL,   -- injection, promptLeak, scope, strict, untrusted, leakOutput, pii
+  rule            text NOT NULL,
+  action          text NOT NULL,   -- bloqueado, registrado, mascarado
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+-- Cada execução do teste adversarial de um assistente.
+CREATE TABLE IF NOT EXISTS redteam_runs (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  assistant_id text NOT NULL,
+  status       text NOT NULL DEFAULT 'running',  -- running, done, failed
+  config       jsonb NOT NULL,                   -- foto da configuração testada
+  summary      jsonb,
+  results      jsonb,
+  error        text,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  finished_at  timestamptz
+);
+CREATE INDEX IF NOT EXISTS redteam_runs_by_assistant ON redteam_runs (assistant_id, created_at DESC);
