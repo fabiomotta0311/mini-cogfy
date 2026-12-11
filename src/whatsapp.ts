@@ -1,29 +1,33 @@
-// WhatsApp Cloud API (Meta): o webhook que recebe mensagens.
+// WhatsApp Cloud API (Meta): webhook que recebe mensagens e funções de envio.
 //
-// Três ideias para a entrevista:
+// Ideias para a entrevista:
 // 1. Verificação (GET): a Meta chama com hub.challenge; devolvemos o valor se o token bater.
-// 2. Responder 200 rápido: a Meta reenvia se demorar. Processamos depois de responder.
-// 3. Idempotência: a mesma mensagem pode chegar 2 vezes. Guardamos o id (wamid) e ignoramos repetidas.
-//
-// Lembrete: fora da janela de 24 h desde a última mensagem do usuário,
-// só dá para mandar "template" aprovado. Aqui só respondemos, então estamos sempre dentro.
+// 2. Responder 200 rápido: a Meta reenvia se demorar. O trabalho vai para a FILA de jobs.
+// 3. Idempotência: a mesma mensagem pode chegar 2 vezes. Guardamos o id (wamid).
+// 4. Janela de 24 h: depois de 24 h sem mensagem do usuário, só dá para mandar TEMPLATE aprovado.
+// 5. Tipos: texto, áudio (baixa a mídia pela Graph API) e resposta de botão (interactive).
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { Store } from './store/store';
 
-export interface IncomingText {
-  id: string; // wamid.XXX — usado na idempotência
-  from: string; // telefone do usuário
-  text: string;
-}
+const GRAPH = 'https://graph.facebook.com/v21.0';
 
-/** Extrai as mensagens de texto do payload da Meta (ignora status de entrega, mídia etc.). */
-export function parseWebhook(body: any): IncomingText[] {
-  const out: IncomingText[] = [];
+export type IncomingWhatsapp =
+  | { id: string; from: string; kind: 'text'; text: string }
+  | { id: string; from: string; kind: 'audio'; mediaId: string; mimeType: string };
+
+/** Extrai as mensagens do payload da Meta (ignora status de entrega e tipos não tratados). */
+export function parseWebhook(body: any): IncomingWhatsapp[] {
+  const out: IncomingWhatsapp[] = [];
   for (const entry of body?.entry ?? []) {
     for (const change of entry.changes ?? []) {
       for (const m of change.value?.messages ?? []) {
-        if (m.type === 'text') out.push({ id: m.id, from: m.from, text: m.text.body });
+        if (m.type === 'text') out.push({ id: m.id, from: m.from, kind: 'text', text: m.text.body });
+        // Clique num botão de resposta: tratamos o título do botão como texto.
+        if (m.type === 'interactive' && m.interactive?.button_reply) {
+          out.push({ id: m.id, from: m.from, kind: 'text', text: m.interactive.button_reply.title });
+        }
+        if (m.type === 'audio') out.push({ id: m.id, from: m.from, kind: 'audio', mediaId: m.audio.id, mimeType: m.audio.mime_type });
       }
     }
   }
@@ -38,38 +42,83 @@ export function validSignature(rawBody: Buffer, header: string | undefined, appS
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** Processa cada mensagem uma única vez. `handle` roda o motor e envia a resposta. */
-export async function processIncoming(
-  messages: IncomingText[],
-  store: Store,
-  handle: (m: IncomingText) => Promise<void>,
-): Promise<{ processed: string[]; skipped: string[] }> {
-  const processed: string[] = [], skipped: string[] = [];
-  for (const m of messages) {
-    if (!(await store.markWebhookMessage(m.id))) {
-      skipped.push(m.id); // já vimos esta: é um reenvio da Meta
-      continue;
-    }
-    await handle(m);
-    processed.push(m.id);
-  }
-  return { processed, skipped };
+/** Guarda cada mensagem uma única vez e devolve só as novas. */
+export async function dedupe(messages: IncomingWhatsapp[], store: Store) {
+  const fresh: IncomingWhatsapp[] = [];
+  for (const m of messages) if (await store.markWebhookMessage(m.id)) fresh.push(m);
+  return fresh;
 }
 
-/** Envia texto pela Graph API. Sem token, só mostra no console (modo estudo). */
-export async function sendWhatsappText(
-  cfg: { accessToken: string; phoneNumberId: string },
-  to: string,
-  text: string,
-) {
-  if (!cfg.accessToken || !cfg.phoneNumberId) {
-    console.log(`[whatsapp:simulado] para ${to}: ${text}`);
-    return;
-  }
-  const res = await fetch(`https://graph.facebook.com/v21.0/${cfg.phoneNumberId}/messages`, {
+/** A janela de 24 h está aberta? (desde a última mensagem do usuário) */
+export function windowOpen(lastUserMessageAt: string | null, now = new Date()) {
+  return !!lastUserMessageAt && now.getTime() - new Date(lastUserMessageAt).getTime() < 24 * 3_600_000;
+}
+
+export interface WhatsappConfig {
+  accessToken: string;
+  phoneNumberId: string;
+}
+
+async function graph(cfg: WhatsappConfig, body: object) {
+  const res = await fetch(`${GRAPH}/${cfg.phoneNumberId}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.accessToken}` },
-    body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'text', text: { body: text } }),
+    body: JSON.stringify({ messaging_product: 'whatsapp', ...body }),
   });
-  if (!res.ok) console.error('[whatsapp] erro ao enviar', res.status, await res.text());
+  // Erro lança exceção: o job da fila tenta de novo, com espera.
+  if (!res.ok) throw new Error(`WhatsApp ${res.status}: ${await res.text()}`);
+}
+
+/** Baixa um áudio recebido: 1) pede a URL da mídia; 2) baixa com o token. */
+export async function downloadMedia(cfg: WhatsappConfig, mediaId: string) {
+  const meta = await fetch(`${GRAPH}/${mediaId}`, { headers: { Authorization: `Bearer ${cfg.accessToken}` } });
+  if (!meta.ok) throw new Error(`mídia ${meta.status}`);
+  const { url, mime_type } = (await meta.json()) as { url: string; mime_type: string };
+  const file = await fetch(url, { headers: { Authorization: `Bearer ${cfg.accessToken}` } });
+  return { audio: Buffer.from(await file.arrayBuffer()), mimeType: mime_type };
+}
+
+/** Envia a resposta: texto, texto com botões, e/ou áudio. Sem token, só mostra no console. */
+export async function sendReply(
+  cfg: WhatsappConfig,
+  to: string,
+  reply: { text: string; buttons?: string[]; audio?: { base64: string; mimeType: string }; audioMode?: 'merge' | 'append' },
+) {
+  if (!cfg.accessToken || !cfg.phoneNumberId) {
+    console.log(`[whatsapp:simulado] para ${to}:`, reply.text, reply.buttons ? `[botões: ${reply.buttons.join(' | ')}]` : '', reply.audio ? '[+ áudio]' : '');
+    return;
+  }
+  const sendText = !(reply.audio && reply.audioMode === 'merge');
+  if (sendText && reply.buttons?.length) {
+    await graph(cfg, {
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: reply.text },
+        action: { buttons: reply.buttons.map((title, i) => ({ type: 'reply', reply: { id: `b${i}`, title } })) },
+      },
+    });
+  } else if (sendText && reply.text) {
+    await graph(cfg, { to, type: 'text', text: { body: reply.text } });
+  }
+  if (reply.audio) {
+    // Áudio: primeiro sobe a mídia, depois manda a mensagem com o id dela.
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('file', new Blob([Buffer.from(reply.audio.base64, 'base64')], { type: reply.audio.mimeType }), 'resposta');
+    const up = await fetch(`${GRAPH}/${cfg.phoneNumberId}/media`, { method: 'POST', headers: { Authorization: `Bearer ${cfg.accessToken}` }, body: form });
+    if (!up.ok) throw new Error(`upload de mídia ${up.status}`);
+    const { id } = (await up.json()) as { id: string };
+    await graph(cfg, { to, type: 'audio', audio: { id } });
+  }
+}
+
+/** Fora da janela de 24 h: só template aprovado no Business Manager. */
+export async function sendTemplate(cfg: WhatsappConfig, to: string, templateName: string) {
+  if (!cfg.accessToken || !cfg.phoneNumberId) {
+    console.log(`[whatsapp:simulado] template "${templateName}" para ${to}`);
+    return;
+  }
+  await graph(cfg, { to, type: 'template', template: { name: templateName, language: { code: 'pt_BR' } } });
 }

@@ -1,11 +1,14 @@
 # mini-cogfy
 
-Uma versão pequena, feita para estudo, do **chat engine** do Cogfy, a plataforma de agentes de IA da Indigo Hive.
-A especificação veio do vídeo em que o CTO, Fernando Kuteken, mostra o motor por dentro.
+Uma versão pequena, feita para estudo, do motor de agentes do **Cogfy**, a plataforma de IA da Indigo Hive.
+A especificação veio do vídeo em que o CTO, Fernando Kuteken, mostra o "chat engine" por dentro, e do que o app deles revela em material público.
 
 A ideia é poder dizer na entrevista técnica: *"construí uma versão pequena do motor de vocês, com a mesma stack"*.
 
-**Stack:** Node.js, TypeScript, Express, PostgreSQL com o driver `pg` e SQL escrito à mão (sem ORM), Vitest e Docker Compose. É a mesma do Cogfy.
+**Stack (a mesma do Cogfy):**
+- **Backend:** Node.js, TypeScript, Express 5, Socket.IO, PostgreSQL com `pg` e SQL à mão (sem ORM), Zod, Vitest e Docker Compose.
+- **Busca:** Typesense, com busca vetorial e híbrida.
+- **Frontend:** React, Vite, React Router, TanStack Query, Tailwind, React Flow e Recharts.
 
 ---
 
@@ -14,72 +17,80 @@ A ideia é poder dizer na entrevista técnica: *"construí uma versão pequena d
 Uma mensagem atravessa uma **pilha de middlewares**, como as camadas de uma cebola. Cada camada faz uma coisa e chama `next()`. Quando o modelo responde, a execução **volta** pelas mesmas camadas, em ordem inversa.
 
 ```ts
-// Um middleware é só isto:
 {
   name: 'exemplo',
   async run(ctx, next, step) {
-    // ... código da IDA (antes do modelo)
+    // ... IDA (antes do modelo)
     await next();          // desce para a próxima camada
-    // ... código da VOLTA (depois do modelo)
+    // ... VOLTA (depois do modelo)
   }
 }
-// Se não chamar next(), a pilha para aqui (curto-circuito).
+// Não chamar next() = parar a pilha aqui (curto-circuito).
 ```
 
-É o mesmo desenho do **Koa** (e do Express, só que com volta). A diferença: aqui `next()` pode ser chamado **mais de uma vez**. É isso que deixa o ciclo de ferramentas simples.
+É o desenho do **Koa**. A diferença: aqui `next()` pode ser chamado **mais de uma vez**, e é isso que deixa o ciclo de ferramentas simples.
 
 ---
 
-## 2. Arquitetura (a pilha montada em `src/agent.ts`)
+## 2. Arquitetura
+
+### A pilha de um assistente (montada a partir do JSON dele)
 
 ```
- Mensagem do usuário (POST /conversations/:id/messages  ou  webhook do WhatsApp)
+ Mensagem (painel, POST /conversations/:id/messages, ou fila do webhook do WhatsApp)
    │
-   ▼  IDA                                                         ▲  VOLTA
- ┌───────────────────────────────────────────────────────────────────────────┐
- │ errorHandler     try/catch em volta de tudo → "erro inesperado"           │
- │ ┌───────────────────────────────────────────────────────────────────────┐ │
- │ │ persist        (age na VOLTA) grava as mensagens no Postgres          │ │
- │ │ ┌───────────────────────────────────────────────────────────────────┐ │ │
- │ │ │ reply(/help)   resposta fixa, sem modelo           ■ pode parar   │ │ │
- │ │ │ rateLimit      5 msgs/min por conversa             ■ pode parar   │ │ │
- │ │ │ instructions   override: prompt base                              │ │ │
- │ │ │ instructions   append: "o nome é X", só se a coluna name existe   │ │ │
- │ │ │ history        últimas 10 mensagens do Postgres                   │ │ │
- │ │ │ classify       modelo diz a persona: medico | farmaceutico        │ │ │
- │ │ │ group:medico        (só se persona = medico)  → instructions      │ │ │
- │ │ │ group:farmaceutico  (só se persona = farm.)   → instructions      │ │ │
- │ │ │ retrieval      RAG na tabela faq (cosseno, maxCount, minSimil.)   │ │ │
- │ │ │ tools          getDate, setUserName — repete next() se preciso ↺  │ │ │
- │ │ │ fallback ┌ llm:openai  ✗ falhou?                                  │ │ │
- │ │ │          └ llm:groq    ✓ tenta o próximo                          │ │ │
- │ │ └───────────────────────────────────────────────────────────────────┘ │ │
- │ └───────────────────────────────────────────────────────────────────────┘ │
- └───────────────────────────────────────────────────────────────────────────┘
-   │
-   ▼  ctx.trace (cada etapa: nome, entrada, saída, ms) → tabela traces
-      GET /conversations/:id/messages/:mid/trace   ← a "inspeção" do vídeo
+   ▼ IDA                                                              ▲ VOLTA
+ errorHandler      try/catch em volta de tudo → "erro inesperado"
+  persist          (VOLTA) grava as mensagens + avisa a tela via Socket.IO
+   humanGate       conversa na fila / com atendente? bot fica quieto ■
+    rateLimit      N mensagens por minuto por conversa                ■
+ ─ ─ ─ ─ ─ ─ ─ ─ ─ daqui para baixo vem dos PLUGINS do assistente ─ ─ ─ ─ ─ ─
+     assistant:triagem
+      transcribe   (IDA) áudio → texto
+      speaker      (VOLTA) texto → voz          [plugin speaker]
+      followUp     (VOLTA) agenda job para daqui a 30 min
+      reply(/help) resposta fixa sem modelo                           ■
+      instructions override: prompt do assistente
+      instructions append: "o nome é X", só se a coluna name existir  [plugin contact]
+      history      últimas N mensagens e/ou últimas X horas
+      routingAgents  modelo escolhe: medico | farmacia | nenhuma
+        └─▶ assistant:medico ... (a pilha do especialista roda AQUI DENTRO)
+      standaloneQuestion  "e aos sábados?" → "horário da clínica aos sábados?"
+      retrieval    RAG: Postgres+cosseno ou Typesense híbrido
+      tools        clock, contact, botões, atendente, HTTP, MCP… ↺ next() de novo
+      fallback ┌ llm:openai   ✗ falhou?
+               └ llm:groq     ✓ tenta o próximo
 ```
 
-O **contexto** (`ctx`) é o objeto que viaja pela pilha. Cada middleware lê e escreve nele:
-`systemPrompt`, `history`, `newMessages` (tudo o que nasce nesta rodada), `tools`, `state.persona`, `reply` e `trace`.
+Cada etapa vai para o **trace** (nome, entrada, saída, erro, ms). O painel desenha o trace com o recuo da cebola.
 
-### O ciclo de ferramentas ("que horas são?")
+### Peças em volta do motor
 
 ```
-tools ──next()──▶ llm  → modelo devolve tool_call getDate (sem texto)
-tools executa getDate, grava o resultado como mensagem "tool"
-tools ──next()──▶ llm  → modelo responde "São 17h33"
+             ┌──────────── Painel React (web/) ────────────┐
+             │ Chat+trace · Assistentes (React Flow + JSON)│
+             │ Atendimento · Custos e jobs · Tabelas       │
+             └──────┬───────────────────────▲──────────────┘
+               HTTP │                       │ Socket.IO (message, trace, routed, conversationUpdated)
+             ┌──────▼───────────────────────┴──────────────┐
+ WhatsApp ──▶│ Express (src/app.ts)                        │
+  webhook    │  └─ dedupe(wamid) → fila jobs ─▶ worker ────┼──▶ motor (pilha) ──▶ OpenAI / Groq / demo
+             │                                  (retry)    │         │
+             └───────────┬─────────────────────────────────┘         ├──▶ servidor MCP (stdio)
+                         │                                           ├──▶ APIs HTTP (ViaCEP…)
+                ┌────────▼────────┐   ┌──────────────┐               └──▶ Typesense
+                │ Postgres (pg)   │   │ Typesense    │
+                │ conversas, msgs,│   │ FAQ com      │
+                │ traces, custo,  │   │ vetores      │
+                │ jobs, tabelas   │   └──────────────┘
+                └─────────────────┘
 ```
-
-Resultado: **4 mensagens gravadas** (user → assistant com tool_call → tool → assistant), exatamente como no vídeo.
-No trace, o `llm` aparece **duas vezes**.
 
 ---
 
 ## 3. Como rodar
 
-Pré-requisitos: Node 20+ e Docker.
+Pré-requisitos: Node 20+ e Docker. **Não precisa de chave de API**: sem chave, tudo usa o provedor **demo** (regras fixas, sem rede), embeddings locais, transcrição simulada e uma voz de mentira (um bipe).
 
 ```powershell
 cd D:\Claude\profile-pro\estudos\mini-cogfy
@@ -95,119 +106,132 @@ npm run db:setup
 ```
 
 ```powershell
-npm test
+npm run typesense:index
+```
+
+```powershell
+npm run build:web
 ```
 
 ```powershell
 npm run dev
 ```
 
-Abra http://localhost:3000. Do lado esquerdo fica o chat. Do lado direito aparece o **trace** de cada mensagem: clique numa mensagem sua para vê-lo.
+Abra **http://localhost:3000**.
 
-**Sem chave de API**, tudo funciona com o **provedor demo** (`src/providers/demo.ts`), um "cérebro" de regras fixas que não usa rede. Os embeddings também ficam locais (`LocalEmbedder`).
-**Com chave**, copie `.env.example` para `.env` e preencha `OPENAI_API_KEY` (e, se quiser, `GROQ_API_KEY`). Chaves só no `.env`, que fica fora do git.
+- `npm test` roda os 44 testes, sem banco e sem chave.
+- `npm run typecheck` confere os tipos do backend e do painel.
+- Para mexer no painel com recarga automática: deixe o `npm run dev` rodando e, noutro terminal, rode `npm run web`. Depois abra http://localhost:5173.
 
-Mensagens para testar:
-
-| Mensagem | O que observar no trace |
-|---|---|
-| `/help` | `reply(/help)` para a pilha; o modelo nem é chamado |
-| `meu nome é Ana` | `tools` chama `llm` duas vezes; `setUserName` grava na coluna `contacts.name` |
-| `tudo bem?` | `instructions(append: nome)` agora injeta "O nome do usuário é Ana" |
-| `que horas são?` | ciclo de ferramenta com `getDate` |
-| `onde fica a clínica?` | `retrieval` mostra a pergunta da FAQ encontrada e o score |
-| `qual a dose do remédio?` | `classify` devolve `farmaceutico`; `group:medico` é pulado |
-| 6 mensagens seguidas em 1 minuto | `rateLimit` bloqueia; o `/help` continua livre |
-
-Para ver o **fallback**: ponha `FORCE_PRIMARY_FAILURE=true` no `.env`. O primeiro provedor falha de propósito, e o trace mostra `llm:primario-quebrado ✗` e depois o reserva respondendo.
-
-### API
-
-| Método e rota | Para quê |
-|---|---|
-| `POST /conversations` | cria conversa + contato → `{ conversationId }` |
-| `POST /conversations/:id/messages` `{ "text": "..." }` | roda o motor → `{ messageId, reply }` |
-| `GET /conversations/:id/messages` | todas as mensagens gravadas (inclui `tool`) |
-| `GET /conversations/:id/messages/:mid/trace` | a inspeção: cada etapa com entrada, saída e ms |
-| `GET /webhooks/whatsapp` | verificação da Meta (`hub.challenge`) |
-| `POST /webhooks/whatsapp` | mensagens do WhatsApp (idempotente pelo `wamid`) |
+**Com chave:** copie `.env.example` para `.env` e preencha `OPENAI_API_KEY` (e, se quiser, `GROQ_API_KEY`). A mesma chave liga o modelo, os embeddings, a transcrição (Whisper) e a voz (TTS). As chaves ficam só no `.env`, que está fora do git.
 
 ---
 
-## 4. Roteiro de estudo, arquivo por arquivo
+## 4. Tour pelo painel
 
-Siga esta ordem. Cada arquivo é curto e comentado.
+| Tela | O que fazer | O que observar |
+|---|---|---|
+| **Chat + trace** | Use as sugestões: `/help`, `meu nome é Ana`, `onde fica a clínica?` e depois `e aos sábados?`, `qual a dose do remédio?`, `quais médicos de cardiologia?`, `quero agendar`, `meu CEP é 30130-010`, `quero falar com um atendente`. Marque **como áudio** antes de enviar | Clique na sua mensagem para abrir o trace e numa etapa para ver a entrada e a saída. O roteamento aparece como `assistant:medico` dentro de `routingAgents`. Os botões de resposta são clicáveis. No modo áudio, a resposta vem com um player |
+| **Assistentes** | Escolha a Triagem e edite o JSON. Troque `"models"` para `["quebrado","groq"]` ou o `engine` do rag para `"typesense"`, ou apague um plugin | O diagrama (React Flow) mostra a pilha remontada. Se o JSON estiver errado, o **Zod** recusa e diz onde está o erro |
+| **Atendimento** | Depois de "quero falar com um atendente", clique em **Assumir**, responda e **Devolva ao bot** | Em tempo real (Socket.IO), a mensagem do atendente aparece no chat. Enquanto a conversa está com humano, o bot não responde |
+| **Custos e jobs** | Mande mensagens e volte aqui | Os tokens são agrupados por hora ou dia e por provedor. A fila mostra os follow-ups agendados e as tentativas de cada job |
+| **Tabelas** | Adicione um lead com "quero desconto" e corrija uma célula com duplo clique | `fase` é classificada por IA, `modelo` sai da fase e `resposta` usa **o modelo da coluna**. A célula corrigida à mão fica travada, e as colunas que dependem dela usam o valor corrigido |
 
-1. **`src/engine/types.ts`**: o contrato. `ChatContext`, `Middleware`, `TraceStep` e o formato das mensagens, igual ao da OpenAI.
-2. **`src/engine/compose.ts`**: **o mais importante.** São cerca de 30 linhas que transformam a lista em cebola e gravam o trace. Entenda `dispatch(i)` e por que `next()` pode ser chamado de novo.
-3. **`test/compose.test.ts`**: prova a ordem ida/volta, o curto-circuito, o errorHandler e a pegadinha do CTO: `reply` antes ou depois do `rateLimit`.
-4. **`src/engine/run.ts`**: uma "rodada". Cria o contexto, roda a pilha e grava o trace.
+---
+
+## 5. Roteiro de estudo, arquivo por arquivo
+
+### Parte 1: o motor (comece aqui)
+1. **`src/engine/types.ts`**: o contrato (`ChatContext`, `Middleware`, `TraceStep`, `Services`).
+2. **`src/engine/compose.ts`**: **o mais importante.** São cerca de 40 linhas que montam a cebola e gravam o trace.
+3. **`test/compose.test.ts`**: a ordem de ida e volta, o curto-circuito, o errorHandler e a pegadinha do CTO (`reply` antes ou depois do `rateLimit`).
+4. **`src/engine/run.ts`** e **`src/engine/model.ts`**: uma rodada, e toda chamada a modelo passando por um lugar só, o que permite contar o custo.
 5. **`src/middlewares/`**, nesta ordem:
-   - `errorHandler.ts`, `reply.ts` e `rateLimit.ts`: o básico de ida e curto-circuito.
-   - `instructions.ts`: os modos override e append e a condição `when`.
-   - `persist.ts`: um middleware que só age **na volta** (com `finally`).
-   - `history.ts`: por que tirar as mensagens de ferramenta do histórico.
-   - `llm.ts`: o centro da cebola; monta o pedido ao modelo.
-   - `tools.ts`: **o ciclo de ferramentas.** Leia junto com o primeiro teste de `test/engine.test.ts`.
-   - `fallback.ts` e `group.ts`: grupos, ou seja, uma mini-pilha dentro da pilha (`compose` reaproveitado).
-   - `classify.ts`: classificador que valida a resposta do modelo contra a lista de categorias.
-   - `retrieval.ts`: RAG sem framework, com o cosseno em `src/rag/embedder.ts`.
-6. **`src/tools.ts`**: ferramentas com JSON Schema e a "memória estruturada" (`setUserName`).
-7. **`src/agent.ts`**: a configuração. Mude a ordem, rode `npm test` e veja o que quebra.
-8. **`src/providers/`**: `openai.ts` (fetch puro e compatível com o Groq trocando a `baseUrl`), `fake.ts` (testes) e `demo.ts`.
-9. **`src/store/`**: `sql.ts` (helper de template no estilo do `pg-script`), `pg.ts` (SQL à mão, transação, `ON CONFLICT`) e `memory.ts`, a mesma interface usada nos testes.
-10. **`sql/schema.sql`**: as tabelas.
-11. **`src/whatsapp.ts`** e **`test/whatsapp.test.ts`**: verificação, assinatura HMAC e idempotência.
-12. **`src/server.ts`**: as rotas Express, que só ligam tudo.
+   - `errorHandler`, `reply` e `rateLimit`
+   - `instructions`
+   - `persist` (só age na volta)
+   - `history` (janela por mensagens e por horas)
+   - `llm`
+   - **`tools`** (o ciclo de ferramentas e o `endsTurn`)
+   - `fallback` e `group` (uma pilha dentro da pilha)
+   - `classify`
+6. **`src/agent.ts`**: uma pilha escrita direto em código, com persona por grupo, como no vídeo. Os testes de `test/engine.test.ts` usam esta pilha.
 
-**Exercícios** (bons para treinar antes da entrevista):
-- Escreva um middleware `transcribeAudio` que, na ida, troca `ctx.input` por um texto fixo quando a mensagem "é áudio".
-- Escreva um `generateSpeech` que age **na volta** e acrescenta `[áudio]` ao `ctx.reply`.
-- Ponha uma ferramenta `handoffToHuman` dentro do `group:medico` apenas.
-- Troque o `rateLimit` em memória por uma tabela no Postgres. Pense em como ficaria com várias instâncias.
-- Adicione o passo de "standalone question" no `retrieval`: reescrever a pergunta usando o histórico antes de gerar o embedding.
+### Parte 2: o produto em volta do motor
+7. **`src/assistants/schema.ts`**: a configuração de um assistente em Zod, com os 13 tipos de plugin.
+8. **`src/assistants/build.ts`**: **como os plugins viram middlewares e ferramentas.** Leia junto com `catalog.ts`.
+9. **`src/middlewares/routingAgents.ts`**: a delegação entre agentes, ou seja, a pilha do especialista rodando dentro da pilha da triagem.
+10. **`src/middlewares/standaloneQuestion.ts`**, **`src/rag/retriever.ts`** e **`src/rag/embedder.ts`**: o RAG completo, com Postgres e com Typesense híbrido.
+11. **`src/middlewares/audio.ts`** e **`src/services/audio.ts`**: transcrição na ida e voz na volta (Whisper e TTS, ou as versões falsas).
+12. **`src/tools.ts`**, **`src/plugins/http.ts`**, **`src/plugins/mcp.ts`** e **`scripts/mcp-demo-server.ts`**: ferramentas, a ferramenta HTTP configurável e o cliente e o servidor MCP.
+13. **`src/middlewares/humanGate.ts`**: a fila de atendimento humano. As rotas `take`, `release` e `agent-messages` ficam em `src/app.ts`.
+14. **`src/queue/queue.ts`** e **`src/queue/handlers.ts`**: a fila no Postgres com `FOR UPDATE SKIP LOCKED`, as novas tentativas com espera e o follow-up que respeita a janela de 24 h.
+15. **`src/whatsapp.ts`**: o webhook, a assinatura HMAC, a idempotência, áudio, botões, templates e a janela de 24 h.
+16. **`src/tables/`**: o Cogfy Tables, com dependências (ordenação topológica), condição, humano no meio e modelo variável.
+17. **`src/store/`** e **`sql/schema.sql`**: SQL à mão no estilo do `pg-script` (`sql.ts`) e a mesma interface em memória para os testes.
+18. **`src/app.ts`** e **`src/server.ts`**: as rotas Express com validação Zod, as salas do Socket.IO e o worker.
+19. **`web/src/`**: o painel. Comece por `main.tsx` (router e query) e depois leia `pages/Chat.tsx` e `components.tsx` (`TraceView`).
+
+### Exercícios para treinar
+- Um plugin `businessHours` que, fora do horário comercial, responde com uma mensagem fixa e não chama o modelo.
+- Guardar o resultado de cada ferramenta numa coluna do contato (memória estruturada genérica).
+- Um eval simples: uma lista de perguntas com a resposta esperada, rodar no motor com o provedor real e medir a taxa de acerto. É um tema que vale estudar.
+- Trocar o rate limit em memória por Postgres ou Redis, pensando em várias instâncias.
+- Um bloco "JavaScript Code" no Tables. Pense em como isolar o código do cliente (`isolated-vm`, outro processo, Lambda).
 
 ---
 
-## 5. Ligação com o Cogfy
+## 6. Ligação com o Cogfy
 
-| Aqui | No Cogfy (vídeo / produto) |
+| Aqui | No Cogfy (vídeo e produto) |
 |---|---|
-| `compose()` + `Middleware` | O chat engine: middlewares que chamam o próximo, com ida e volta |
-| `ctx.trace` + rota `/trace` | A **inspeção** de cada mensagem: requisição, resposta e tempo de cada etapa |
-| `errorHandler` | "Error handler": responde "erro inesperado" |
-| `rateLimit` / `reply` | Rate limit e Reply, com a discussão da **ordem** (`/help` livre ou não) |
-| `instructions` (override/append + `when`) | Middleware de instruções com modo e condição |
-| `setUserName` + `instructions(append: nome)` | **Memória estruturada**: o nome vai para uma coluna e volta ao prompt só quando existe. *"Usar software para tornar a IA mais determinística."* |
-| `history` | Últimas N mensagens |
-| `retrieval` + tabela `faq` | Collection retrieval: vetores, máximo de itens, similaridade mínima, sobre uma coleção de P&R pré-processada |
-| `tools` | Ciclo de ferramentas; "que horas são?" grava 4 mensagens |
-| `fallback` | Downstream fallback entre provedores (OpenAI, Groq, Maritaca...) |
-| `classify` + `group` | Grupos com condição por persona. Um número de WhatsApp atende vários perfis (caso Onde Ir, da Unimed-BH) |
-| `persist` | Persistência obrigatória, na volta |
-| `PgStore` + `sql\`\`` | Postgres com SQL à mão; o CTO mantém o `pg-script` |
-| `whatsapp.ts` | Canal WhatsApp Cloud API: webhook, verificação e idempotência |
+| `compose()` + `Middleware` | Chat engine: middlewares que chamam o próximo, com ida e volta |
+| trace + tela Chat | **Inspeção** de cada mensagem: requisição, resposta e tempo de cada etapa |
+| `errorHandler`, `rateLimit`, `reply` | Error handler, Rate limit, Reply, e a discussão da **ordem** |
+| `transcribe` / `speaker` (merge/append) | Transcribe audio na ida, Generate speech/Speaker na volta |
+| `instructions` (override/append + condição) | Middleware de instruções |
+| plugin `contact` | **Memória estruturada**: o nome numa coluna. *"Usar software para tornar a IA mais determinística"* |
+| `history` (mensagens/horas) | Janela de contexto por número de mensagens ou por horas |
+| `standaloneQuestion` | Middleware "Standalone Question" |
+| `retrieval` + Typesense | Collection retrieval e o plugin "Typesense RAG" (busca híbrida) |
+| `tools` (+ `endsTurn`) | Tool Call e Tool Result; "que horas são?" grava 4 mensagens |
+| plugin `replyButtons` | Plugin "Reply Buttons" (botões interativos do WhatsApp) |
+| plugin `httpRequest` | Plugin "HTTP Request" |
+| plugin `mcp` | Plugin "MCP Server" que fornece ferramentas ao assistente |
+| `fallback` + registro de provedores | Downstream fallback (OpenAI, Groq, Maritaca...) |
+| `classify` + `group` (em `agent.ts`) | Grupos de middlewares com condição por persona |
+| `routingAgents` | Plugin "Routing Agents" (caso Onde Ir, da Unimed-BH) |
+| `humanGate` + `assignConversation` + tela Atendimento | "Service Queues" e "Assign Conversation" |
+| `followUp` + fila + janela de 24 h | Gatilho "Follow Up" e a regra de template da Meta |
+| fila de jobs com retry | "Erros nos workflows: novas tentativas e espera entre elas" |
+| `llm_usage` + tela Custos | Custo por chave de API, por hora e dia, por provedor |
+| `src/tables/` + tela Tabelas | Cogfy Tables: coleções, colunas, operações, condição, humano no meio, "tudo é variável" |
+| assistentes em JSON + Zod + tela Assistentes | Tela de configuração do assistente (instruções, modelos, reasoning effort, plugins) |
+| Socket.IO | Chat em tempo real (`wss://messenger-api.cogfy.com`) |
+| React Flow | O editor visual de workflows deles |
 
-**O que ficou de fora**, de propósito: transcrição de áudio, geração de voz, custo por chave, filas, Socket.IO, Typesense ou pgvector, frontend em React e editor de fluxo. São bons assuntos para dizer "eu faria assim" na entrevista.
+**Fora de propósito:** editor de fluxos de verdade (aqui o React Flow só desenha a pilha), WhatsApp Flows e data exchange, Embedded Signup, login (Entra ID), i18n, Sentry e PostHog, e deploy na AWS. São bons assuntos para dizer "eu faria assim".
 
 ---
 
-## 6. Frases prontas para a entrevista
+## 7. Frases prontas para a entrevista
 
-- "O motor é uma cebola: `compose` vira uma cadeia de `next()`. A ordem é a configuração, e eu tenho um teste mostrando que `reply` antes do `rateLimit` libera o `/help`."
-- "O ciclo de ferramentas é só o middleware de tools chamando `next()` de novo enquanto o modelo pedir ferramenta, com um limite de rodadas para não entrar em loop."
-- "Fallback e roteamento por persona são o mesmo conceito: um **grupo** de middlewares, que é uma pilha dentro da pilha."
-- "Para observabilidade, o próprio `compose` registra cada etapa: entrada, saída, erro e milissegundos."
-- "No webhook do WhatsApp: respondo 200 na hora, confiro a assinatura HMAC e uso o `wamid` com `ON CONFLICT DO NOTHING` para ser idempotente, porque a Meta reenvia."
-- "Os testes usam um provedor falso que grava os pedidos. Assim eu confiro exatamente o que o modelo recebeu, sem gastar token."
+- "O motor é uma cebola: `compose` vira uma cadeia de `next()`. A ordem é a configuração, e tenho um teste mostrando que `reply` antes do `rateLimit` libera o `/help`."
+- "Os plugins são só fábricas: cada um devolve middlewares, ferramentas ou as duas coisas. O assistente é um JSON validado com Zod, e a pilha é remontada quando ele muda."
+- "O Routing Agents roda a pilha do especialista **dentro** da pilha da triagem. A persistência fica na parte de fora, então nada é gravado duas vezes."
+- "O ciclo de ferramentas é o middleware de tools chamando `next()` de novo, com um limite de rodadas. Ferramenta com `endsTurn`, como a de botões, encerra a rodada sem uma segunda chamada ao modelo."
+- "O webhook do WhatsApp responde 200 na hora, confere o HMAC, deduplica pelo `wamid` e põe a mensagem numa fila no Postgres com `SKIP LOCKED` e novas tentativas com espera."
+- "Follow-up: antes de enviar, confiro se o usuário respondeu e se a janela de 24 h está aberta. Se fechou, só template aprovado."
+- "Toda chamada a modelo passa por um `callModel`, que registra os tokens. O custo sai por provedor, por hora."
+- "No Tables, as colunas são ordenadas por dependência (ordenação topológica). A célula corrigida à mão trava, e o modelo de um prompt pode vir de outra coluna."
 
 ---
 
-## 7. WhatsApp com o número de teste da Meta (opcional)
+## 8. WhatsApp com o número de teste da Meta (opcional)
 
 1. Crie um app em developers.facebook.com e adicione o produto WhatsApp. A Meta dá um número de teste gratuito.
-2. Copie o *Phone number ID* e o token temporário para o `.env` (`WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`). Escolha um `WHATSAPP_VERIFY_TOKEN`.
-3. Exponha a porta 3000 com um túnel (ngrok ou cloudflared) e configure o webhook como `https://SEU-TUNEL/webhooks/whatsapp`, com o mesmo verify token. Assine o campo `messages`.
-4. Adicione o seu celular como destinatário autorizado e mande uma mensagem para o número de teste.
+2. Ponha no `.env` o `WHATSAPP_PHONE_NUMBER_ID`, o `WHATSAPP_ACCESS_TOKEN` (temporário), um `WHATSAPP_VERIFY_TOKEN` escolhido por você e, se quiser conferir a assinatura, o `WHATSAPP_APP_SECRET`.
+3. Exponha a porta 3000 com um túnel (ngrok ou cloudflared) e configure o webhook como `https://SEU-TUNEL/webhooks/whatsapp`, assinando o campo `messages`.
+4. Cadastre o seu celular como destinatário autorizado e mande texto, áudio ou clique nos botões.
 
-Sem token, o servidor só mostra no console a resposta que mandaria. Dá para testar com `curl`, mandando um payload igual ao de `test/whatsapp.test.ts`.
+Sem token, o servidor só mostra no console o que mandaria. Os payloads de exemplo estão em `test/whatsapp.test.ts`.

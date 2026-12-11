@@ -1,43 +1,78 @@
 // Store em memória: mesma interface do PgStore, sem banco. Usado nos testes.
 
 import { randomUUID } from 'node:crypto';
-import type { Store, StoredMessage, FaqRow } from './store';
-import type { ChatMessage, Contact, TraceStep } from '../engine/types';
+import type { Store, StoredMessage, FaqRow, UsageRow } from './store';
+import type { ChatMessage, Contact, Conversation, ConversationStatus, TraceStep, UsageRecord } from '../engine/types';
+import type { AssistantConfig } from '../assistants/schema';
+import type { Collection, TableRecord, CellInfo } from '../tables/types';
+
+type ConvRow = Omit<Conversation, 'contact'> & { contactId: string };
 
 export class MemoryStore implements Store {
   contacts = new Map<string, Contact>();
-  conversations = new Map<string, string>(); // conversationId -> contactId
+  conversations = new Map<string, ConvRow>();
   messages = new Map<string, StoredMessage[]>();
   traces = new Map<string, TraceStep[]>();
   webhookIds = new Set<string>();
+  usage: (UsageRecord & { costUsd: number; conversationId: string; createdAt: Date })[] = [];
+  assistants = new Map<string, AssistantConfig>();
+  collections = new Map<string, Collection>();
+  records: TableRecord[] = [];
 
   constructor(public faq: FaqRow[] = []) {}
 
-  async createConversation(phone: string | null = null) {
-    const contact: Contact = { id: randomUUID(), phone, name: null };
-    const conversationId = randomUUID();
-    this.contacts.set(contact.id, contact);
-    this.conversations.set(conversationId, contact.id);
-    this.messages.set(conversationId, []);
-    return { conversationId, contact: { ...contact } };
+  private view(row: ConvRow): Conversation {
+    const { contactId, ...rest } = row;
+    return { ...rest, contact: { ...this.contacts.get(contactId)! } };
   }
 
-  async findOrCreateConversationByPhone(phone: string) {
-    for (const [conversationId, contactId] of this.conversations) {
-      const contact = this.contacts.get(contactId)!;
-      if (contact.phone === phone) return { conversationId, contact: { ...contact } };
+  async createConversation(opts: { phone?: string | null; assistantId?: string } = {}) {
+    const contact: Contact = { id: randomUUID(), phone: opts.phone ?? null, name: null };
+    this.contacts.set(contact.id, contact);
+    const row: ConvRow = {
+      conversationId: randomUUID(), contactId: contact.id, assistantId: opts.assistantId ?? 'triagem',
+      status: 'bot', queue: null, lastUserMessageAt: null,
+    };
+    this.conversations.set(row.conversationId, row);
+    this.messages.set(row.conversationId, []);
+    return this.view(row);
+  }
+
+  async findOrCreateConversationByPhone(phone: string, assistantId?: string) {
+    for (const row of this.conversations.values()) {
+      if (this.contacts.get(row.contactId)!.phone === phone) return this.view(row);
     }
-    return this.createConversation(phone);
+    return this.createConversation({ phone, assistantId });
   }
 
   async getConversation(conversationId: string) {
-    const contactId = this.conversations.get(conversationId);
-    if (!contactId) return null;
-    return { conversationId, contact: { ...this.contacts.get(contactId)! } };
+    const row = this.conversations.get(conversationId);
+    return row ? this.view(row) : null;
   }
 
-  async lastMessages(conversationId: string, limit: number) {
-    return (this.messages.get(conversationId) ?? []).slice(-limit).map((m) => m.message);
+  async listConversations(filter: { status?: ConversationStatus } = {}) {
+    return [...this.conversations.values()].filter((r) => !filter.status || r.status === filter.status).map((r) => this.view(r));
+  }
+
+  async setConversationAssistant(conversationId: string, assistantId: string) {
+    this.conversations.get(conversationId)!.assistantId = assistantId;
+  }
+
+  async setConversationStatus(conversationId: string, status: ConversationStatus, queue: string | null = null) {
+    Object.assign(this.conversations.get(conversationId)!, { status, queue });
+  }
+
+  async setContactName(contactId: string, name: string) {
+    const c = this.contacts.get(contactId);
+    if (c) c.name = name;
+  }
+
+  async lastMessages(conversationId: string, opts: { limit: number; sinceHours?: number }) {
+    const since = opts.sinceHours ? Date.now() - opts.sinceHours * 3_600_000 : 0;
+    return (this.messages.get(conversationId) ?? [])
+      .filter((m) => new Date(m.createdAt).getTime() > since)
+      .slice(-opts.limit)
+      .map((m) => m.message);
   }
 
   async listMessages(conversationId: string) {
@@ -46,15 +81,15 @@ export class MemoryStore implements Store {
 
   async saveMessages(conversationId: string, messages: ChatMessage[], firstId?: string) {
     const list = this.messages.get(conversationId) ?? [];
-    messages.forEach((message, i) => {
-      list.push({ id: i === 0 && firstId ? firstId : randomUUID(), message, createdAt: new Date().toISOString() });
-    });
+    const saved = messages.map((message, i) => ({
+      id: i === 0 && firstId ? firstId : randomUUID(), message, createdAt: new Date().toISOString(),
+    }));
+    list.push(...saved);
     this.messages.set(conversationId, list);
-  }
-
-  async setContactName(contactId: string, name: string) {
-    const c = this.contacts.get(contactId);
-    if (c) c.name = name;
+    if (messages.some((m) => m.role === 'user')) {
+      this.conversations.get(conversationId)!.lastUserMessageAt = new Date().toISOString();
+    }
+    return saved;
   }
 
   async saveTrace(_conversationId: string, messageId: string, steps: TraceStep[]) {
@@ -78,5 +113,70 @@ export class MemoryStore implements Store {
     if (this.webhookIds.has(messageId)) return false;
     this.webhookIds.add(messageId);
     return true;
+  }
+
+  async saveUsage(conversationId: string, records: (UsageRecord & { costUsd: number })[]) {
+    this.usage.push(...records.map((r) => ({ ...r, conversationId, createdAt: new Date() })));
+  }
+
+  async usageReport(granularity: 'hour' | 'day'): Promise<UsageRow[]> {
+    const rows = new Map<string, UsageRow>();
+    for (const u of this.usage) {
+      const d = new Date(u.createdAt);
+      d.setUTCMinutes(0, 0, 0);
+      if (granularity === 'day') d.setUTCHours(0);
+      const key = `${d.toISOString()}|${u.provider}|${u.model}`;
+      const row = rows.get(key) ?? { bucket: d.toISOString(), provider: u.provider, model: u.model, calls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 };
+      row.calls++;
+      row.inputTokens += u.inputTokens;
+      row.outputTokens += u.outputTokens;
+      row.costUsd += u.costUsd;
+      rows.set(key, row);
+    }
+    return [...rows.values()];
+  }
+
+  async listAssistants() {
+    return [...this.assistants.values()];
+  }
+
+  async getAssistant(id: string) {
+    return this.assistants.get(id) ?? null;
+  }
+
+  async upsertAssistant(config: AssistantConfig) {
+    this.assistants.set(config.id, config);
+  }
+
+  async listCollections() {
+    return [...this.collections.values()];
+  }
+
+  async getCollection(name: string) {
+    return this.collections.get(name) ?? null;
+  }
+
+  async upsertCollection(c: Collection) {
+    this.collections.set(c.name, c);
+  }
+
+  async listRecords(collection: string) {
+    return this.records.filter((r) => r.collection === collection);
+  }
+
+  async getRecord(id: number) {
+    return this.records.find((r) => r.id === id) ?? null;
+  }
+
+  async insertRecord(collection: string, data: Record<string, unknown>, manual: string[], cells: Record<string, CellInfo>) {
+    const rec: TableRecord = { id: this.records.length + 1, collection, data, manual, cells, updatedAt: new Date().toISOString() };
+    this.records.push(rec);
+    return rec;
+  }
+
+  async updateRecord(id: number, data: Record<string, unknown>, manual: string[], cells: Record<string, CellInfo>) {
+    const rec = this.records.find((r) => r.id === id)!;
+    Object.assign(rec, { data, manual, cells, updatedAt: new Date().toISOString() });
+    return rec;
   }
 }

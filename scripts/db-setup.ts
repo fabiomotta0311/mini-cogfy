@@ -1,15 +1,32 @@
-// Cria as tabelas e insere a FAQ de exemplo. Uso: npm run db:setup
+// Cria as tabelas, a FAQ, os assistentes e a coleção de leads. Uso: npm run db:setup
+// Pode rodar de novo: os assistentes do catálogo voltam ao padrão.
 import 'dotenv/config';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
+import { PgStore } from '../src/store/pg';
+import { CATALOG } from '../src/assistants/catalog';
+import { LEADS, SAMPLE_LEADS } from '../src/tables/catalog';
+import { computeRecord } from '../src/tables/engine';
+import { buildProviders, config } from '../src/config';
 
-const url = process.env.DATABASE_URL ?? 'postgres://cogfy:cogfy@localhost:5433/minicogfy';
-const client = new pg.Client({ connectionString: url });
+const pool = new pg.Pool({ connectionString: config.databaseUrl });
 
-await client.connect();
 for (const file of ['sql/schema.sql', 'sql/seed.sql']) {
-  const sql = await readFile(file, 'utf8');
-  await client.query(sql); // o driver aceita vários comandos num texto só, sem parâmetros
+  await pool.query(await readFile(file, 'utf8')); // vários comandos num texto só, sem parâmetros
   console.log(`ok: ${file}`);
 }
-await client.end();
+
+const store = new PgStore(pool);
+for (const a of CATALOG) await store.upsertAssistant(a);
+console.log(`ok: ${CATALOG.length} assistentes (${CATALOG.map((a) => a.id).join(', ')})`);
+
+await store.upsertCollection(LEADS);
+if ((await store.listRecords('leads')).length === 0) {
+  const providers = buildProviders();
+  for (const lead of SAMPLE_LEADS) {
+    const { data, cells } = await computeRecord(LEADS, lead, [], { getProvider: (n) => providers.get(n) });
+    await store.insertRecord('leads', data, [], cells);
+  }
+}
+console.log('ok: coleção leads');
+await pool.end();

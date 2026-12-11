@@ -8,7 +8,7 @@ import type { LlmProvider, LlmRequest, LlmResponse } from '../engine/types';
  */
 export class FakeProvider implements LlmProvider {
   requests: LlmRequest[] = [];
-  constructor(public name: string, private respond: (req: LlmRequest) => LlmResponse) {}
+  constructor(public name: string, private respond: (req: LlmRequest) => LlmResponse, public model = 'fake') {}
 
   async chat(req: LlmRequest) {
     // Cópia profunda: o contexto continua mudando depois desta chamada.
@@ -19,6 +19,7 @@ export class FakeProvider implements LlmProvider {
 
 /** Um provedor que sempre falha. Serve para ver o fallback funcionar. */
 export class FailingProvider implements LlmProvider {
+  model = 'nenhum';
   constructor(public name = 'sempre-falha') {}
   async chat(): Promise<LlmResponse> {
     throw new Error(`${this.name}: falha simulada (como um 503 da OpenAI)`);

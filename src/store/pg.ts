@@ -2,61 +2,104 @@
 
 import pg from 'pg';
 import { sql } from './sql';
-import type { Store, StoredMessage, FaqRow } from './store';
-import type { ChatMessage, Contact, TraceStep } from '../engine/types';
+import type { Store, StoredMessage, FaqRow, UsageRow } from './store';
+import type { ChatMessage, Conversation, ConversationStatus, TraceStep, UsageRecord } from '../engine/types';
+import type { AssistantConfig } from '../assistants/schema';
+import type { Collection, TableRecord, CellInfo } from '../tables/types';
 
 // Converte uma linha da tabela messages no formato ChatMessage.
 function rowToMessage(r: any): ChatMessage {
-  if (r.role === 'tool') return { role: 'tool', content: r.content, toolCallId: r.tool_call_id };
+  const meta = r.meta ?? undefined;
+  if (r.role === 'tool') return { role: 'tool', content: r.content, toolCallId: r.tool_call_id, meta };
   if (r.role === 'assistant') {
     return r.tool_calls
-      ? { role: 'assistant', content: r.content, toolCalls: r.tool_calls }
-      : { role: 'assistant', content: r.content };
+      ? { role: 'assistant', content: r.content, toolCalls: r.tool_calls, meta }
+      : { role: 'assistant', content: r.content, meta };
   }
-  return { role: 'user', content: r.content };
+  return { role: 'user', content: r.content, meta };
 }
 
-function rowToContact(r: any): Contact {
-  return { id: r.contact_id, phone: r.phone, name: r.name };
+function rowToConversation(r: any): Conversation {
+  return {
+    conversationId: r.id,
+    contact: { id: r.contact_id, phone: r.phone, name: r.name },
+    assistantId: r.assistant_id,
+    status: r.status,
+    queue: r.queue,
+    lastUserMessageAt: r.last_user_message_at ? new Date(r.last_user_message_at).toISOString() : null,
+  };
 }
+
+function rowToRecord(r: any): TableRecord {
+  return { id: r.id, collection: r.collection, data: r.data, manual: r.manual, cells: r.cells, updatedAt: r.updated_at };
+}
+
+// Mesma consulta em vários métodos: conversa + contato.
+const CONVERSATION_SELECT = `
+  SELECT cv.id, cv.assistant_id, cv.status, cv.queue, cv.last_user_message_at,
+         ct.id AS contact_id, ct.phone, ct.name
+  FROM conversations cv JOIN contacts ct ON ct.id = cv.contact_id`;
 
 export class PgStore implements Store {
   constructor(private pool: pg.Pool) {}
 
-  async createConversation(phone: string | null = null) {
+  // ---------------- conversas ----------------
+
+  async createConversation(opts: { phone?: string | null; assistantId?: string } = {}) {
     const { rows: [c] } = await this.pool.query(
-      sql`INSERT INTO contacts (phone) VALUES (${phone}) RETURNING id, phone, name`,
+      sql`INSERT INTO contacts (phone) VALUES (${opts.phone ?? null}) RETURNING id`,
     );
-    const { rows: [conv] } = await this.pool.query(
-      sql`INSERT INTO conversations (contact_id) VALUES (${c.id}) RETURNING id`,
-    );
-    return { conversationId: conv.id, contact: { id: c.id, phone: c.phone, name: c.name } };
+    const { rows: [conv] } = await this.pool.query(sql`
+      INSERT INTO conversations (contact_id, assistant_id) VALUES (${c.id}, ${opts.assistantId ?? 'triagem'})
+      RETURNING id`);
+    return (await this.getConversation(conv.id))!;
   }
 
-  async findOrCreateConversationByPhone(phone: string) {
-    const { rows } = await this.pool.query(sql`
-      SELECT cv.id, ct.id AS contact_id, ct.phone, ct.name
-      FROM conversations cv JOIN contacts ct ON ct.id = cv.contact_id
-      WHERE ct.phone = ${phone}
-      ORDER BY cv.created_at LIMIT 1`);
-    if (rows[0]) return { conversationId: rows[0].id, contact: rowToContact(rows[0]) };
-    return this.createConversation(phone);
+  async findOrCreateConversationByPhone(phone: string, assistantId?: string) {
+    const { rows } = await this.pool.query({
+      text: `${CONVERSATION_SELECT} WHERE ct.phone = $1 ORDER BY cv.created_at LIMIT 1`,
+      values: [phone],
+    });
+    return rows[0] ? rowToConversation(rows[0]) : this.createConversation({ phone, assistantId });
   }
 
   async getConversation(conversationId: string) {
-    const { rows } = await this.pool.query(sql`
-      SELECT cv.id, ct.id AS contact_id, ct.phone, ct.name
-      FROM conversations cv JOIN contacts ct ON ct.id = cv.contact_id
-      WHERE cv.id = ${conversationId}`);
-    return rows[0] ? { conversationId: rows[0].id, contact: rowToContact(rows[0]) } : null;
+    const { rows } = await this.pool.query({ text: `${CONVERSATION_SELECT} WHERE cv.id = $1`, values: [conversationId] });
+    return rows[0] ? rowToConversation(rows[0]) : null;
   }
 
-  async lastMessages(conversationId: string, limit: number) {
-    // Pega as N mais recentes e devolve em ordem cronológica.
+  async listConversations(filter: { status?: ConversationStatus } = {}) {
+    const { rows } = await this.pool.query({
+      text: `${CONVERSATION_SELECT} WHERE ($1::text IS NULL OR cv.status = $1)
+             ORDER BY cv.last_user_message_at DESC NULLS LAST LIMIT 100`,
+      values: [filter.status ?? null],
+    });
+    return rows.map(rowToConversation);
+  }
+
+  async setConversationAssistant(conversationId: string, assistantId: string) {
+    await this.pool.query(sql`UPDATE conversations SET assistant_id = ${assistantId} WHERE id = ${conversationId}`);
+  }
+
+  async setConversationStatus(conversationId: string, status: ConversationStatus, queue: string | null = null) {
+    await this.pool.query(sql`UPDATE conversations SET status = ${status}, queue = ${queue} WHERE id = ${conversationId}`);
+  }
+
+  async setContactName(contactId: string, name: string) {
+    await this.pool.query(sql`UPDATE contacts SET name = ${name} WHERE id = ${contactId}`);
+  }
+
+  // ---------------- mensagens e trace ----------------
+
+  async lastMessages(conversationId: string, opts: { limit: number; sinceHours?: number }) {
+    // Pega as N mais recentes (dentro da janela de horas, se houver) e devolve em ordem cronológica.
     const { rows } = await this.pool.query(sql`
       SELECT * FROM (
-        SELECT * FROM messages WHERE conversation_id = ${conversationId}
-        ORDER BY seq DESC LIMIT ${limit}
+        SELECT * FROM messages
+        WHERE conversation_id = ${conversationId}
+          AND (${opts.sinceHours ?? null}::numeric IS NULL
+               OR created_at > now() - make_interval(secs => ${(opts.sinceHours ?? 0) * 3600}))
+        ORDER BY seq DESC LIMIT ${opts.limit}
       ) recentes ORDER BY seq`);
     return rows.map(rowToMessage);
   }
@@ -71,28 +114,31 @@ export class PgStore implements Store {
   async saveMessages(conversationId: string, messages: ChatMessage[], firstId?: string) {
     // Uma transação: ou grava a rodada inteira, ou nada.
     const client = await this.pool.connect();
+    const saved: StoredMessage[] = [];
     try {
       await client.query('BEGIN');
       for (const [i, m] of messages.entries()) {
         const id = i === 0 && firstId ? firstId : null;
         const toolCalls = m.role === 'assistant' && m.toolCalls ? JSON.stringify(m.toolCalls) : null;
         const toolCallId = m.role === 'tool' ? m.toolCallId : null;
-        await client.query(sql`
-          INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id)
+        const { rows: [r] } = await client.query(sql`
+          INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id, meta)
           VALUES (COALESCE(${id}::uuid, gen_random_uuid()), ${conversationId}, ${m.role},
-                  ${m.content}, ${toolCalls}::jsonb, ${toolCallId})`);
+                  ${m.content}, ${toolCalls}::jsonb, ${toolCallId}, ${m.meta ? JSON.stringify(m.meta) : null}::jsonb)
+          RETURNING id, created_at`);
+        saved.push({ id: r.id, message: m, createdAt: r.created_at });
+      }
+      if (messages.some((m) => m.role === 'user')) {
+        await client.query(sql`UPDATE conversations SET last_user_message_at = now() WHERE id = ${conversationId}`);
       }
       await client.query('COMMIT');
+      return saved;
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
     } finally {
       client.release();
     }
-  }
-
-  async setContactName(contactId: string, name: string) {
-    await this.pool.query(sql`UPDATE contacts SET name = ${name} WHERE id = ${contactId}`);
   }
 
   async saveTrace(conversationId: string, messageId: string, steps: TraceStep[]) {
@@ -106,6 +152,8 @@ export class PgStore implements Store {
       SELECT steps FROM traces WHERE conversation_id = ${conversationId} AND message_id = ${messageId}`);
     return rows[0]?.steps ?? null;
   }
+
+  // ---------------- RAG e WhatsApp ----------------
 
   async listFaq(): Promise<FaqRow[]> {
     const { rows } = await this.pool.query(sql`SELECT id, question, answer, embedding FROM faq ORDER BY id`);
@@ -122,5 +170,92 @@ export class PgStore implements Store {
       INSERT INTO processed_webhook_messages (message_id) VALUES (${messageId})
       ON CONFLICT (message_id) DO NOTHING`);
     return rowCount === 1;
+  }
+
+  // ---------------- custo ----------------
+
+  async saveUsage(conversationId: string, records: (UsageRecord & { costUsd: number })[]) {
+    for (const r of records) {
+      await this.pool.query(sql`
+        INSERT INTO llm_usage (conversation_id, provider, model, purpose, input_tokens, output_tokens, cost_usd)
+        VALUES (${conversationId}, ${r.provider}, ${r.model}, ${r.purpose}, ${r.inputTokens}, ${r.outputTokens}, ${r.costUsd})`);
+    }
+  }
+
+  async usageReport(granularity: 'hour' | 'day'): Promise<UsageRow[]> {
+    const { rows } = await this.pool.query(sql`
+      SELECT date_trunc(${granularity}, created_at) AS bucket, provider, model,
+             count(*)::int AS calls, sum(input_tokens)::int AS input_tokens,
+             sum(output_tokens)::int AS output_tokens, sum(cost_usd)::float AS cost_usd
+      FROM llm_usage
+      GROUP BY 1, 2, 3
+      ORDER BY 1 DESC, 2
+      LIMIT 200`);
+    return rows.map((r) => ({
+      bucket: new Date(r.bucket).toISOString(), provider: r.provider, model: r.model, calls: r.calls,
+      inputTokens: r.input_tokens, outputTokens: r.output_tokens, costUsd: r.cost_usd,
+    }));
+  }
+
+  // ---------------- assistentes ----------------
+
+  async listAssistants() {
+    const { rows } = await this.pool.query(sql`SELECT config FROM assistants ORDER BY id`);
+    return rows.map((r) => r.config as AssistantConfig);
+  }
+
+  async getAssistant(id: string) {
+    const { rows } = await this.pool.query(sql`SELECT config FROM assistants WHERE id = ${id}`);
+    return (rows[0]?.config as AssistantConfig) ?? null;
+  }
+
+  async upsertAssistant(config: AssistantConfig) {
+    await this.pool.query(sql`
+      INSERT INTO assistants (id, config) VALUES (${config.id}, ${JSON.stringify(config)}::jsonb)
+      ON CONFLICT (id) DO UPDATE SET config = EXCLUDED.config, updated_at = now()`);
+  }
+
+  // ---------------- Cogfy Tables ----------------
+
+  async listCollections() {
+    const { rows } = await this.pool.query(sql`SELECT name, columns FROM collections ORDER BY name`);
+    return rows as Collection[];
+  }
+
+  async getCollection(name: string) {
+    const { rows } = await this.pool.query(sql`SELECT name, columns FROM collections WHERE name = ${name}`);
+    return (rows[0] as Collection) ?? null;
+  }
+
+  async upsertCollection(c: Collection) {
+    await this.pool.query(sql`
+      INSERT INTO collections (name, columns) VALUES (${c.name}, ${JSON.stringify(c.columns)}::jsonb)
+      ON CONFLICT (name) DO UPDATE SET columns = EXCLUDED.columns`);
+  }
+
+  async listRecords(collection: string) {
+    const { rows } = await this.pool.query(sql`SELECT * FROM records WHERE collection = ${collection} ORDER BY id`);
+    return rows.map(rowToRecord);
+  }
+
+  async getRecord(id: number) {
+    const { rows } = await this.pool.query(sql`SELECT * FROM records WHERE id = ${id}`);
+    return rows[0] ? rowToRecord(rows[0]) : null;
+  }
+
+  async insertRecord(collection: string, data: Record<string, unknown>, manual: string[], cells: Record<string, CellInfo>) {
+    const { rows } = await this.pool.query(sql`
+      INSERT INTO records (collection, data, manual, cells)
+      VALUES (${collection}, ${JSON.stringify(data)}::jsonb, ${manual}, ${JSON.stringify(cells)}::jsonb)
+      RETURNING *`);
+    return rowToRecord(rows[0]);
+  }
+
+  async updateRecord(id: number, data: Record<string, unknown>, manual: string[], cells: Record<string, CellInfo>) {
+    const { rows } = await this.pool.query(sql`
+      UPDATE records SET data = ${JSON.stringify(data)}::jsonb, manual = ${manual},
+                         cells = ${JSON.stringify(cells)}::jsonb, updated_at = now()
+      WHERE id = ${id} RETURNING *`);
+    return rowToRecord(rows[0]);
   }
 }

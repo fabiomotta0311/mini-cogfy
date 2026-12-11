@@ -4,8 +4,13 @@
 
 import type { Middleware } from '../engine/types';
 
-export function rateLimit(opts: { perMinute: number; message?: string; now?: () => number }): Middleware {
-  const hits = new Map<string, number[]>(); // conversationId -> horários das mensagens
+export function rateLimit(opts: {
+  perMinute: number;
+  message?: string;
+  now?: () => number;
+  hits?: Map<string, number[]>; // compartilhado entre assistentes (a pilha é recriada quando a config muda)
+}): Middleware {
+  const hits = opts.hits ?? new Map<string, number[]>(); // conversationId -> horários das mensagens
   const now = opts.now ?? Date.now;
 
   return {

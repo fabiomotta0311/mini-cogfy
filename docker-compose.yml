@@ -1,4 +1,4 @@
-# Sobe só o Postgres. A porta 5433 evita conflito com um Postgres local na 5432.
+# Sobe o Postgres e o Typesense. A porta 5433 evita conflito com um Postgres local na 5432.
 services:
   postgres:
     image: postgres:16
@@ -11,5 +11,16 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
 
+  # Motor de busca com busca vetorial e híbrida (o Cogfy tem o plugin "Typesense RAG").
+  # A chave abaixo é só para desenvolvimento local, não é credencial de nenhum serviço.
+  typesense:
+    image: typesense/typesense:29.0
+    command: --data-dir /data --api-key=chave-local-de-desenvolvimento --enable-cors
+    ports:
+      - "8108:8108"
+    volumes:
+      - tsdata:/data
+
 volumes:
   pgdata:
+  tsdata:

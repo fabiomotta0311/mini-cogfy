@@ -3,6 +3,7 @@
 // (prompt de sistema + histórico + mensagens desta rodada + ferramentas).
 
 import type { LlmProvider, Middleware } from '../engine/types';
+import { callModel } from '../engine/model';
 
 export function llm(provider: LlmProvider): Middleware {
   return {
@@ -12,10 +13,11 @@ export function llm(provider: LlmProvider): Middleware {
         system: ctx.systemPrompt,
         messages: [...ctx.history, ...ctx.newMessages],
         tools: ctx.tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
+        reasoningEffort: ctx.assistant?.reasoningEffort,
       };
       step.input = req; // é isso que a "inspeção" mostra: o pedido exato ao modelo
 
-      const res = await provider.chat(req);
+      const res = await callModel(ctx, provider, req, 'resposta');
       step.output = res;
 
       ctx.lastResponse = res;

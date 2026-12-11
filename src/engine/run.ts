@@ -2,9 +2,8 @@
 
 import { randomUUID } from 'node:crypto';
 import type { Pipeline } from './compose';
-import type { ChatContext, Contact } from './types';
-import type { Store } from '../store/store';
-import type { Embedder } from '../rag/embedder';
+import type { ChatContext, Conversation, Incoming, Services } from './types';
+import { costUsd } from './model';
 
 export interface TurnResult {
   messageId: string;
@@ -14,27 +13,36 @@ export interface TurnResult {
 
 export async function runTurn(
   pipeline: Pipeline,
-  args: { conversationId: string; contact: Contact; text: string; store: Store; embedder: Embedder },
+  args: { conversation: Conversation; text: string; incoming?: Incoming; services: Services },
 ): Promise<TurnResult> {
   const messageId = randomUUID();
   const ctx: ChatContext = {
-    conversationId: args.conversationId,
+    conversation: args.conversation,
+    conversationId: args.conversation.conversationId,
     messageId,
-    contact: args.contact,
+    contact: args.conversation.contact,
     input: args.text,
+    incoming: args.incoming ?? { type: 'text' },
+    outgoing: {},
     systemPrompt: '',
     history: [],
     newMessages: [{ role: 'user', content: args.text }], // a pergunta já entra como mensagem nova
     tools: [],
+    usage: [],
     state: {},
     trace: [],
     depth: 0,
-    services: { store: args.store, embedder: args.embedder },
+    services: args.services,
   };
 
   await pipeline(ctx);
 
   // O trace só fica completo quando a pilha inteira voltou, por isso é gravado aqui fora.
-  await args.store.saveTrace(args.conversationId, messageId, ctx.trace);
+  const { store, events } = args.services;
+  await store.saveTrace(ctx.conversationId, messageId, ctx.trace);
+  if (ctx.usage.length) {
+    await store.saveUsage(ctx.conversationId, ctx.usage.map((u) => ({ ...u, costUsd: costUsd(u.model, u.inputTokens, u.outputTokens) })));
+  }
+  events.emit(ctx.conversationId, 'trace', { messageId });
   return { messageId, reply: ctx.reply ?? '', ctx };
 }

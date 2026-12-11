@@ -5,6 +5,7 @@
 
 import type { Tool } from './engine/types';
 
+// Plugin "Clock".
 export const getDate: Tool = {
   name: 'getDate',
   description: 'Retorna a data e a hora atuais no fuso de São Paulo.',
@@ -14,8 +15,8 @@ export const getDate: Tool = {
   },
 };
 
-// "Memória estruturada": em vez de confiar no histórico, gravamos o nome numa coluna.
-// Um middleware de instructions (modo append) devolve o nome ao prompt em toda mensagem.
+// Plugin "Contact" — memória estruturada: em vez de confiar no histórico, gravamos o nome
+// numa coluna. Um middleware de instructions (modo append) devolve o nome ao prompt.
 export const setUserName: Tool = {
   name: 'setUserName',
   description: 'Salva o nome do usuário quando ele disser como se chama.',
@@ -31,3 +32,46 @@ export const setUserName: Tool = {
     return { ok: true, name: args.name };
   },
 };
+
+// Plugin "Reply Buttons": a resposta sai com botões (no WhatsApp, até 3, com até 20 caracteres).
+// endsTurn: o texto e os botões já são a resposta final; o modelo não é chamado de novo.
+export const replyButtons: Tool = {
+  name: 'responderComBotoes',
+  description: 'Responde ao usuário com uma pergunta e até 3 botões de opção. Use quando houver poucas opções claras.',
+  parameters: {
+    type: 'object',
+    properties: {
+      texto: { type: 'string' },
+      botoes: { type: 'array', items: { type: 'string', maxLength: 20 }, minItems: 1, maxItems: 3 },
+    },
+    required: ['texto', 'botoes'],
+    additionalProperties: false,
+  },
+  endsTurn: true,
+  async execute(args: { texto: string; botoes: string[] }, ctx) {
+    ctx.reply = args.texto;
+    ctx.outgoing.buttons = args.botoes.slice(0, 3).map((b) => b.slice(0, 20));
+    return { ok: true };
+  },
+};
+
+// Plugin "Assign Conversation": coloca a conversa numa fila de atendimento humano.
+export function assignToQueue(queue: string): Tool {
+  return {
+    name: 'transferirParaAtendente',
+    description: 'Transfere a conversa para um atendente humano. Use quando o usuário pedir ou quando você não puder ajudar.',
+    parameters: {
+      type: 'object',
+      properties: { motivo: { type: 'string' } },
+      required: ['motivo'],
+      additionalProperties: false,
+    },
+    async execute(args: { motivo: string }, ctx) {
+      await ctx.services.store.setConversationStatus(ctx.conversationId, 'queued', queue);
+      ctx.conversation.status = 'queued';
+      ctx.conversation.queue = queue;
+      ctx.services.events.emit(null, 'conversationUpdated', { conversationId: ctx.conversationId, queue, motivo: args.motivo });
+      return { ok: true, fila: queue, aviso: 'Diga ao usuário que um atendente vai responder em breve.' };
+    },
+  };
+}

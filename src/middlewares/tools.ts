@@ -7,6 +7,9 @@
 //
 // "Que horas são?" gera 4 mensagens gravadas:
 //   user → assistant (pedido de getDate) → tool (resultado) → assistant (resposta)
+//
+// Ferramenta com endsTurn (ex.: responder com botões) encerra a rodada:
+// o próprio resultado já é a resposta, sem chamar o modelo de novo.
 
 import type { Middleware, Tool } from '../engine/types';
 
@@ -17,6 +20,7 @@ export function tools(list: Tool[], opts: { maxRounds?: number } = {}): Middlewa
     name: 'tools',
     async run(ctx, next, step) {
       ctx.tools.push(...list);
+      step.input = { disponiveis: list.map((t) => t.name) };
       const executed: unknown[] = [];
 
       await next(); // primeira chamada ao modelo
@@ -24,12 +28,14 @@ export function tools(list: Tool[], opts: { maxRounds?: number } = {}): Middlewa
       for (let round = 0; ctx.lastResponse?.toolCalls.length; round++) {
         if (round >= maxRounds) throw new Error(`O modelo pediu ferramentas mais de ${maxRounds} vezes seguidas`);
 
+        let endTurn = false;
         for (const call of ctx.lastResponse.toolCalls) {
           const tool = list.find((t) => t.name === call.name);
           let result: unknown;
           try {
             if (!tool) throw new Error(`ferramenta desconhecida: ${call.name}`);
             result = await tool.execute(JSON.parse(call.arguments || '{}'), ctx);
+            if (tool.endsTurn) endTurn = true;
           } catch (err) {
             // O erro volta para o modelo como resultado: ele pode se corrigir.
             result = { erro: err instanceof Error ? err.message : String(err) };
@@ -38,6 +44,16 @@ export function tools(list: Tool[], opts: { maxRounds?: number } = {}): Middlewa
           executed.push({ ferramenta: call.name, argumentos: call.arguments, resultado: result });
         }
 
+        if (endTurn) {
+          // A ferramenta já definiu ctx.reply (e talvez botões): vira a resposta final.
+          ctx.newMessages.push({
+            role: 'assistant',
+            content: ctx.reply ?? '',
+            meta: ctx.outgoing.buttons ? { buttons: ctx.outgoing.buttons } : undefined,
+          });
+          ctx.lastResponse = undefined;
+          break;
+        }
         await next(); // chama o modelo de novo, agora com o resultado
       }
       step.output = { executadas: executed };

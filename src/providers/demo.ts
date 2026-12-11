@@ -1,41 +1,98 @@
 // "Cérebro" de demonstração: regras fixas, sem rede, para rodar o projeto sem chave.
-// Ele imita o comportamento de um modelo de verdade o bastante para você ver
-// o ciclo de ferramentas, o classificador de persona e o RAG no trace.
+// Ele imita um modelo de verdade o bastante para você ver no trace:
+// ferramentas, classificador, roteamento, reescrita da pergunta, RAG e botões.
+// Cada tipo de pedido começa com uma palavra-chave no prompt de sistema
+// (CLASSIFICADOR, REESCRITA, ROTEADOR), definida pelo middleware que pede.
 
 import type { LlmRequest } from '../engine/types';
 import { FakeProvider, text, toolCall } from './fake';
 
+// Palavras que puxam cada categoria (classificador do chat e das tabelas).
+const KEYWORDS: Record<string, RegExp> = {
+  farmaceutico: /farm[aá]c|rem[eé]dio|medicamento|dose|receita/,
+  farmacia: /farm[aá]c|rem[eé]dio|medicamento|dose|receita|entrega/,
+  medico: /consulta|sintoma|febre|dor|exame|m[eé]dic/,
+  negociacao: /pre[cç]o|desconto|valor|proposta|contrato|parcel/,
+  qualificacao: /conhecer|saber mais|informa|interesse|como funciona/,
+  reclamacao: /reclama|problema|ruim|demor|errad/,
+};
+
+const pick = (input: string, options: string[]) =>
+  options.find((o) => KEYWORDS[o]?.test(input)) ?? 'nenhuma';
+
 export function createDemoProvider(name = 'demo') {
   return new FakeProvider(name, (req: LlmRequest) => {
     const last = req.messages[req.messages.length - 1];
-
-    // 1) Pedido do classificador de persona (ver middlewares/classify.ts).
-    if (req.system.startsWith('CLASSIFICADOR')) {
-      const t = (last?.content ?? '').toLowerCase();
-      return text(/farm[aá]c|rem[eé]dio|medicamento|dose|receita/.test(t) ? 'farmaceutico' : 'medico');
-    }
-
-    // 2) Acabou de receber o resultado de uma ferramenta: responde usando o resultado.
-    if (last?.role === 'tool') return text(`[demo] Pronto. Resultado da ferramenta: ${last.content}`);
-
     const input = (last?.content ?? '').toLowerCase();
 
-    // 3) Perguntas que pedem ferramenta.
-    if (/que horas|que dia|data de hoje|hor[aá]rio atual/.test(input)) return toolCall('getDate', {});
-    const nome = input.match(/meu nome [eé] ([a-zà-ú]+)/i);
-    if (nome) return toolCall('setUserName', { name: nome[1][0].toUpperCase() + nome[1].slice(1) });
+    // 1) Classificador: "CLASSIFICADOR ... categorias: a, b, c."
+    if (req.system.startsWith('CLASSIFICADOR')) {
+      const cats = req.system.match(/categorias: ([^.]+)\./)?.[1].split(',').map((c) => c.trim()) ?? [];
+      const found = pick(input, cats);
+      return text(found === 'nenhuma' ? cats[0] : found);
+    }
 
-    // 4) Resposta comum: mostra o que o "modelo" recebeu, para fins de estudo.
-    const persona = req.system.match(/Persona: (\w+)/)?.[1] ?? 'nenhuma';
+    // 2) Roteador: "ROTEADOR ... rotas: id1, id2." → escolhe uma rota ou "nenhuma".
+    if (req.system.startsWith('ROTEADOR')) {
+      const routes = req.system.match(/rotas: ([^.]+)\./)?.[1].split(',').map((c) => c.trim()) ?? [];
+      return text(pick(input, routes));
+    }
+
+    // 3) Reescrita (standalone question): junta a última pergunta do histórico com a nova.
+    if (req.system.startsWith('REESCRITA')) {
+      const anterior = req.messages.slice(0, -1).filter((m) => m.role === 'user').at(-1)?.content ?? '';
+      return text(input.length < 25 && anterior ? `${anterior} (${last.content})` : String(last.content));
+    }
+
+    // 3b) Célula de planilha (operação "prompt" do Cogfy Tables).
+    if (req.system.startsWith('Você preenche uma célula')) {
+      const lead = String(last.content).match(/lead (\w+)/)?.[1] ?? 'cliente';
+      const fase = String(last.content).match(/Fase do funil: (\w+)/)?.[1];
+      const textos: Record<string, string> = {
+        negociacao: `Oi, ${lead}! Posso preparar uma proposta com desconto por volume. Quantos usuários vocês têm hoje?`,
+        qualificacao: `Oi, ${lead}! Que bom que se interessou. Posso te mostrar como funciona numa conversa rápida?`,
+        reclamacao: `Oi, ${lead}, sinto muito pelo problema. Já encaminhei para o time resolver hoje.`,
+      };
+      // O nome do provedor aparece no texto: assim dá para ver que o modelo veio da coluna "modelo".
+      return text(`[${name}] ${textos[fase ?? ''] ?? `Oi, ${lead}!`}`);
+    }
+
+    // 4) Acabou de receber o resultado de uma ferramenta: responde usando o resultado.
+    if (last?.role === 'tool') return text(`[demo] Pronto. Resultado da ferramenta: ${last.content}`);
+
+    // 5) Perguntas que pedem ferramenta (só se a ferramenta estiver disponível).
+    const has = (n: string) => req.tools.some((t) => t.name === n || t.name.endsWith(`_${n}`));
+    const tool = (n: string) => req.tools.find((t) => t.name === n || t.name.endsWith(`_${n}`))!.name;
+
+    if (has('getDate') && /que horas|que dia|data de hoje|hor[aá]rio atual/.test(input)) return toolCall('getDate', {});
+    const nome = input.match(/meu nome [eé] ([a-zà-ú]+)/i);
+    if (has('setUserName') && nome) return toolCall('setUserName', { name: nome[1][0].toUpperCase() + nome[1].slice(1) });
+    if (has('transferirParaAtendente') && /atendente|humano|pessoa de verdade/.test(input)) {
+      return toolCall('transferirParaAtendente', { motivo: 'usuário pediu atendimento humano' });
+    }
+    if (has('buscarMedicos') && /m[eé]dicos? (de|da|do) /.test(input)) {
+      return toolCall(tool('buscarMedicos'), { especialidade: input.split(/ (?:de|da|do) /).pop()!.replace(/\W+$/, '') });
+    }
+    if (has('consultarCep') && /\d{5}-?\d{3}/.test(input)) {
+      return toolCall('consultarCep', { cep: input.match(/\d{5}-?\d{3}/)![0].replace('-', '') });
+    }
+    if (has('responderComBotoes') && /agendar|marcar/.test(input)) {
+      return toolCall('responderComBotoes', { texto: 'Qual período você prefere?', botoes: ['Manhã', 'Tarde', 'Noite'] });
+    }
+
+    // 6) Resposta comum: mostra o que o "modelo" recebeu, para fins de estudo.
+    const persona = req.system.match(/Persona: (\w+)/)?.[1];
     const usuario = req.system.match(/O nome do usuário é (\w+)/)?.[1];
     const faq = req.system.match(/R: (.+)/)?.[1];
+    const assistente = req.system.match(/^Você é (.+?)[.,]/)?.[1];
     return text(
       [
-        `[demo] Persona: ${persona}.`,
+        assistente ? `[demo · ${assistente}]` : '[demo]',
+        persona ? `Persona: ${persona}.` : null,
         usuario ? `Oi, ${usuario}!` : null,
-        faq ? `Pela base: ${faq}` : 'Não achei nada na base de conhecimento.',
-        `(histórico com ${req.messages.length - 1} mensagens anteriores)`,
+        faq ? `Pela base: ${faq}` : req.system.includes('Use estas informações') ? null : 'Não achei nada na base de conhecimento.',
+        req.messages.length > 1 ? `(vi ${req.messages.length - 1} mensagens anteriores)` : null,
       ].filter(Boolean).join(' '),
     );
-  });
+  }, 'regras-fixas');
 }

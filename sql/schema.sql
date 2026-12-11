@@ -57,3 +57,66 @@ CREATE TABLE IF NOT EXISTS processed_webhook_messages (
   message_id  text PRIMARY KEY,
   received_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- =====================================================================
+-- Parte 2: assistentes, atendimento humano, custo, fila e Cogfy Tables.
+-- ALTER ... IF NOT EXISTS deixa rodar de novo num banco que já existe.
+-- =====================================================================
+
+-- Assistente = configuração em JSON (instruções, modelos, plugins). Validada com Zod no código.
+CREATE TABLE IF NOT EXISTS assistants (
+  id         text PRIMARY KEY,
+  config     jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Conversa ganha: assistente atual (Routing Agents), status e fila (atendimento humano)
+-- e a hora da última mensagem do usuário (janela de 24 h do WhatsApp).
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS assistant_id text NOT NULL DEFAULT 'triagem';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'bot';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS queue text;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_user_message_at timestamptz;
+
+-- Dados extras da mensagem (autor humano, botões, áudio, follow-up).
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS meta jsonb;
+
+-- Custo por chamada de modelo. O painel agrupa por hora ou dia e por provedor.
+CREATE TABLE IF NOT EXISTS llm_usage (
+  id              bigserial PRIMARY KEY,
+  conversation_id uuid REFERENCES conversations(id),
+  provider        text NOT NULL,
+  model           text NOT NULL,
+  purpose         text NOT NULL,
+  input_tokens    int NOT NULL,
+  output_tokens   int NOT NULL,
+  cost_usd        numeric(12, 6) NOT NULL,
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+-- Fila de jobs (webhook, follow-up) com tentativas e espera.
+CREATE TABLE IF NOT EXISTS jobs (
+  id           bigserial PRIMARY KEY,
+  type         text NOT NULL,
+  payload      jsonb NOT NULL,
+  status       text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'done', 'failed')),
+  attempts     int NOT NULL DEFAULT 0,
+  max_attempts int NOT NULL DEFAULT 3,
+  run_at       timestamptz NOT NULL DEFAULT now(),
+  last_error   text,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS jobs_pending ON jobs (run_at) WHERE status = 'pending';
+
+-- Cogfy Tables: a definição das colunas fica em JSON; cada registro guarda os valores em JSON.
+CREATE TABLE IF NOT EXISTS collections (
+  name    text PRIMARY KEY,
+  columns jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS records (
+  id         serial PRIMARY KEY,
+  collection text NOT NULL REFERENCES collections(name),
+  data       jsonb NOT NULL DEFAULT '{}',
+  manual     text[] NOT NULL DEFAULT '{}', -- células corrigidas por humano
+  cells      jsonb NOT NULL DEFAULT '{}',  -- status de cada célula no último cálculo
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
