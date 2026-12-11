@@ -1,0 +1,46 @@
+// 7. tools — o ciclo de chamada de ferramentas.
+//
+// Ida:   registra as ferramentas no contexto (o llm as manda ao modelo).
+// Volta: se o modelo pediu ferramenta (resposta sem texto, só tool_calls):
+//        executa cada uma, guarda o resultado como mensagem "tool"
+//        e chama next() DE NOVO, para o modelo responder com o resultado.
+//
+// "Que horas são?" gera 4 mensagens gravadas:
+//   user → assistant (pedido de getDate) → tool (resultado) → assistant (resposta)
+
+import type { Middleware, Tool } from '../engine/types';
+
+export function tools(list: Tool[], opts: { maxRounds?: number } = {}): Middleware {
+  const maxRounds = opts.maxRounds ?? 5; // proteção contra o modelo pedir ferramentas para sempre
+
+  return {
+    name: 'tools',
+    async run(ctx, next, step) {
+      ctx.tools.push(...list);
+      const executed: unknown[] = [];
+
+      await next(); // primeira chamada ao modelo
+
+      for (let round = 0; ctx.lastResponse?.toolCalls.length; round++) {
+        if (round >= maxRounds) throw new Error(`O modelo pediu ferramentas mais de ${maxRounds} vezes seguidas`);
+
+        for (const call of ctx.lastResponse.toolCalls) {
+          const tool = list.find((t) => t.name === call.name);
+          let result: unknown;
+          try {
+            if (!tool) throw new Error(`ferramenta desconhecida: ${call.name}`);
+            result = await tool.execute(JSON.parse(call.arguments || '{}'), ctx);
+          } catch (err) {
+            // O erro volta para o modelo como resultado: ele pode se corrigir.
+            result = { erro: err instanceof Error ? err.message : String(err) };
+          }
+          ctx.newMessages.push({ role: 'tool', toolCallId: call.id, content: JSON.stringify(result) });
+          executed.push({ ferramenta: call.name, argumentos: call.arguments, resultado: result });
+        }
+
+        await next(); // chama o modelo de novo, agora com o resultado
+      }
+      step.output = { executadas: executed };
+    },
+  };
+}

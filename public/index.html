@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>mini-cogfy</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; display: grid; grid-template-columns: 1fr 1.3fr; height: 100vh; }
+  section { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid #ddd; }
+  h2 { margin: 0; padding: 12px 16px; font-size: 16px; border-bottom: 1px solid #ddd; }
+  #chat, #trace { flex: 1; overflow: auto; padding: 12px 16px; }
+  .msg { margin: 6px 0; padding: 8px 10px; border-radius: 8px; max-width: 85%; white-space: pre-wrap; cursor: default; }
+  .user { background: #dcf8c6; margin-left: auto; cursor: pointer; }
+  .assistant { background: #f1f1f1; }
+  form { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid #ddd; }
+  input { flex: 1; padding: 8px; }
+  .step { border-left: 3px solid #4a7; margin: 4px 0; padding: 4px 8px; background: #fafafa; }
+  .step.stop { border-color: #e90; } .step.err { border-color: #d33; }
+  .step summary { cursor: pointer; font-family: monospace; }
+  pre { font-size: 12px; white-space: pre-wrap; margin: 4px 0; }
+  .hint { color: #777; font-size: 13px; }
+</style>
+</head>
+<body>
+<section>
+  <h2>Chat <span class="hint">(clique numa mensagem sua para ver o trace)</span></h2>
+  <div id="chat"></div>
+  <form id="form"><input id="text" placeholder="Tente: /help, que horas são?, meu nome é Ana, onde fica a clínica?" autocomplete="off"><button>Enviar</button></form>
+</section>
+<section>
+  <h2>Inspeção (trace da pilha)</h2>
+  <div id="trace"><p class="hint">Envie uma mensagem.</p></div>
+</section>
+<script>
+  let conversationId;
+  const chat = document.getElementById('chat');
+  const trace = document.getElementById('trace');
+
+  function bubble(role, text, messageId) {
+    const el = document.createElement('div');
+    el.className = 'msg ' + role;
+    el.textContent = text;
+    if (messageId) el.onclick = () => showTrace(messageId);
+    chat.appendChild(el);
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  async function showTrace(mid) {
+    const res = await fetch(`/conversations/${conversationId}/messages/${mid}/trace`);
+    const { steps } = await res.json();
+    trace.innerHTML = '';
+    for (const s of steps) {
+      const d = document.createElement('details');
+      d.className = 'step' + (s.error ? ' err' : !s.calledNext ? ' stop' : '');
+      d.style.marginLeft = (s.depth * 14) + 'px';
+      const flag = s.error ? ' ✗ ' + s.error : !s.calledNext ? ' ■ parou aqui' : '';
+      d.innerHTML = `<summary>${s.name} — ${s.durationMs} ms${flag}</summary>`;
+      if (s.input !== undefined) d.innerHTML += `<b>entrada</b><pre>${esc(JSON.stringify(s.input, null, 2))}</pre>`;
+      if (s.output !== undefined) d.innerHTML += `<b>saída</b><pre>${esc(JSON.stringify(s.output, null, 2))}</pre>`;
+      trace.appendChild(d);
+    }
+  }
+  const esc = (t) => t.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+  document.getElementById('form').onsubmit = async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('text');
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    if (!conversationId) conversationId = (await (await fetch('/conversations', { method: 'POST' })).json()).conversationId;
+    const res = await fetch(`/conversations/${conversationId}/messages`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }),
+    });
+    const { messageId, reply } = await res.json();
+    bubble('user', text, messageId);
+    bubble('assistant', reply);
+    showTrace(messageId);
+  };
+</script>
+</body>
+</html>
