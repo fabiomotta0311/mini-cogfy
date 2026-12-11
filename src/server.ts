@@ -10,9 +10,13 @@ import { createHandlers } from './queue/handlers';
 import { PgCosineRetriever, TypesenseRetriever } from './rag/retriever';
 import { AssistantRuntime } from './assistants/build';
 import { createApp } from './app';
+import { ConnectionService } from './connections/service';
+import { loadMasterKey } from './connections/crypto';
 import type { Services } from './engine/types';
 
 const pool = new pg.Pool({ connectionString: config.databaseUrl });
+// Sem este handler, uma conexão ociosa que cai (Postgres reiniciou) derruba o processo inteiro.
+pool.on('error', (err) => console.error('[pg] conexão perdida:', err.message));
 const store = new PgStore(pool);
 const embedder = buildEmbedder();
 const providers = buildProviders();
@@ -39,7 +43,10 @@ const services: Services = {
 };
 
 const runtime = new AssistantRuntime({ providers, loadConfig: (id) => store.getAssistant(id) });
-const app = createApp({ services, runtime, whatsapp: config.whatsapp });
+// Conexões do banco entram no registro de provedores antes do servidor abrir.
+const connections = new ConnectionService(store, providers, loadMasterKey());
+await connections.reload();
+const app = createApp({ services, runtime, connections, whatsapp: config.whatsapp });
 const server = createServer(app);
 
 io = new Server(server, { cors: { origin: 'http://localhost:5173' } });
@@ -53,6 +60,6 @@ startWorker(services.queue, createHandlers({ services, runtime, whatsapp: config
 
 server.listen(config.port, () => {
   console.log(`mini-cogfy em http://localhost:${config.port}`);
-  console.log(`provedores: ${providers.names().map((n) => `${n}=${providers.get(n).name}`).join(', ')}`);
+  console.log(`provedores: ${providers.describe().map((d) => `${d.name}=${d.connection ? `conexão "${d.connection}"` : d.provider}`).join(', ')}`);
   console.log(`embeddings: ${embedder.name} | áudio: ${services.transcriber.name} / ${services.speaker.name}`);
 });

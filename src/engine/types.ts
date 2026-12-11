@@ -61,6 +61,8 @@ export interface LlmResponse {
 export interface LlmProvider {
   name: string; // ex.: "openai"
   model: string; // ex.: "gpt-4o-mini" (usado no cálculo de custo)
+  /** Qual conexão (credencial do workspace) atende. Sem isto, veio do .env. */
+  connection?: { id: string; name: string };
   chat(req: LlmRequest): Promise<LlmResponse>;
 }
 
@@ -107,6 +109,9 @@ export interface UsageRecord extends LlmUsage {
   provider: string;
   model: string;
   purpose: string; // "resposta", "classificar", "reescrever"...
+  connectionId?: string;
+  connectionName?: string;
+  credits: number; // créditos do workspace gastos nesta chamada
 }
 
 export interface Services {

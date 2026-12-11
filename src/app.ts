@@ -10,6 +10,11 @@ import type { AssistantRuntime } from './assistants/build';
 import { AssistantSchema } from './assistants/schema';
 import { runTurn } from './engine/run';
 import { computeRecord } from './tables/engine';
+import type { Collection } from './tables/types';
+import type { UsageRecord } from './engine/types';
+import { costUsd, metered } from './engine/model';
+import { ConnectionInput, ValidationError, type ConnectionService } from './connections/service';
+import { PROVIDER_TYPES } from './connections/catalog';
 import { dedupe, parseWebhook, sendReply, validSignature, type WhatsappConfig } from './whatsapp';
 
 // Valida o corpo com Zod; em caso de erro responde 400 com os detalhes.
@@ -27,9 +32,10 @@ const SendMessage = z.union([
 export function createApp(deps: {
   services: Services;
   runtime: AssistantRuntime;
+  connections: ConnectionService;
   whatsapp: WhatsappConfig & { verifyToken: string; appSecret: string };
 }) {
-  const { services, runtime, whatsapp } = deps;
+  const { services, runtime, whatsapp, connections } = deps;
   const { store, queue, events } = services;
   const app = express();
 
@@ -57,6 +63,56 @@ export function createApp(deps: {
 
   app.get('/providers', (_req, res) => {
     res.json(services.providers.names());
+  });
+
+  // ---------------- conexões (credenciais do workspace) ----------------
+  // O segredo entra por aqui e nunca sai: as respostas só trazem config_hint (••••1234).
+
+  app.get('/connections', async (_req, res) => {
+    res.json({ types: PROVIDER_TYPES, connections: await connections.list(), slots: services.providers.describe() });
+  });
+
+  app.post('/connections', async (req, res) => {
+    const body = parse(ConnectionInput, req.body, res);
+    if (!body) return;
+    try {
+      res.status(201).json({ id: await connections.create(body) });
+    } catch (err) {
+      if (err instanceof ValidationError) return void res.status(400).json({ error: err.message });
+      if (/unique|já existe/i.test((err as Error).message)) return void res.status(409).json({ error: 'já existe uma conexão com esse nome' });
+      throw err;
+    }
+  });
+
+  app.patch('/connections/:id', async (req, res) => {
+    const body = parse(z.object({ enabled: z.boolean().optional(), isDefault: z.literal(true).optional(), name: z.string().min(1).max(60).optional() }), req.body, res);
+    if (!body) return;
+    await connections.update(req.params.id, body);
+    res.json({ ok: true });
+  });
+
+  app.delete('/connections/:id', async (req, res) => {
+    await connections.remove(req.params.id);
+    res.status(204).end();
+  });
+
+  app.post('/connections/:id/test', async (req, res) => {
+    res.json(await connections.test(req.params.id));
+  });
+
+  // ---------------- workspace: créditos e tasks ----------------
+
+  app.get('/workspace', async (_req, res) => {
+    res.json(await store.getWorkspace());
+  });
+
+  // "Recarregar créditos" (num produto de verdade, isto viria do pagamento).
+  app.post('/workspace/credits', async (req, res) => {
+    const body = parse(z.object({ credits: z.number().int().min(0).max(10_000_000) }), req.body, res);
+    if (!body) return;
+    const ws = await store.setWorkspaceCredits(body.credits);
+    events.emit(null, 'workspace', ws);
+    res.json(ws);
   });
 
   // ---------------- conversas ----------------
@@ -143,7 +199,24 @@ export function createApp(deps: {
 
   // ---------------- Cogfy Tables ----------------
 
-  const tableDeps = { getProvider: (n: string) => services.providers.get(n) };
+  // Calcular um registro = 1 task. Cada célula de IA gasta créditos, como no chat.
+  async function computeCharged(collection: Collection, input: Record<string, unknown>, manual: string[]) {
+    const usage: UsageRecord[] = [];
+    const deps = { getProvider: (n: string) => metered(services.providers.get(n), usage, `tabela:${collection.name}`) };
+    const result = await computeRecord(collection, input, manual, deps);
+    if (usage.length) await store.saveUsage(null, usage.map((u) => ({ ...u, costUsd: costUsd(u.model, u.inputTokens, u.outputTokens) })));
+    const ws = await store.chargeWorkspace(usage.reduce((s, u) => s + u.credits, 0), 1);
+    events.emit(null, 'workspace', ws);
+    return result;
+  }
+
+  // Sem créditos ou tasks, a tabela não calcula (402 = Payment Required).
+  async function hasBalance(res: Response) {
+    const ws = await store.getWorkspace();
+    if (ws.credits > 0 && ws.tasksUsed < ws.tasksLimit) return true;
+    res.status(402).json({ error: 'o workspace ficou sem créditos ou tasks' });
+    return false;
+  }
 
   app.get('/collections', async (_req, res) => {
     res.json(await store.listCollections());
@@ -159,8 +232,8 @@ export function createApp(deps: {
     const collection = await store.getCollection(req.params.name);
     if (!collection) return void res.status(404).json({ error: 'coleção não encontrada' });
     const body = parse(z.object({ data: z.record(z.string(), z.unknown()) }), req.body, res);
-    if (!body) return;
-    const { data, cells } = await computeRecord(collection, body.data, [], tableDeps);
+    if (!body || !(await hasBalance(res))) return;
+    const { data, cells } = await computeCharged(collection, body.data, []);
     res.status(201).json(await store.insertRecord(collection.name, data, [], cells));
   });
 
@@ -171,12 +244,12 @@ export function createApp(deps: {
     const record = await store.getRecord(Number(req.params.id));
     if (!collection || !record) return void res.status(404).json({ error: 'registro não encontrado' });
     const body = parse(z.object({ data: z.record(z.string(), z.unknown()).default({}), unlock: z.array(z.string()).default([]) }), req.body, res);
-    if (!body) return;
+    if (!body || !(await hasBalance(res))) return;
 
     const computedCols = new Set(collection.columns.filter((c) => c.operation).map((c) => c.name));
     const manual = [...new Set([...record.manual, ...Object.keys(body.data).filter((k) => computedCols.has(k))])]
       .filter((k) => !body.unlock.includes(k));
-    const { data, cells } = await computeRecord(collection, { ...record.data, ...body.data }, manual, tableDeps);
+    const { data, cells } = await computeCharged(collection, { ...record.data, ...body.data }, manual);
     res.json(await store.updateRecord(record.id, data, manual, cells));
   });
 

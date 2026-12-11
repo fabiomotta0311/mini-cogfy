@@ -16,3 +16,4 @@ export { transcribe, speaker } from './audio';
 export { standaloneQuestion } from './standaloneQuestion';
 export { routingAgents } from './routingAgents';
 export { followUp } from './followUp';
+export { credits } from './credits';

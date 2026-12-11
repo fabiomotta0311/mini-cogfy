@@ -18,7 +18,10 @@ export const api = {
   post: <T>(url: string, body?: unknown) => req<T>('POST', url, body ?? {}),
   put: <T>(url: string, body: unknown) => req<T>('PUT', url, body),
   patch: <T>(url: string, body: unknown) => req<T>('PATCH', url, body),
+  delete: (url: string) => fetch(url, { method: 'DELETE' }),
 };
+
+export interface Workspace { name: string; credits: number; tasksUsed: number; tasksLimit: number }
 
 export interface Conversation {
   conversationId: string;

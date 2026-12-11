@@ -24,10 +24,31 @@ export interface UsageRow {
   bucket: string; // início da hora ou do dia
   provider: string;
   model: string;
+  connection: string; // nome da conexão, ou ".env" quando a chave veio do arquivo
   calls: number;
+  credits: number;
   inputTokens: number;
   outputTokens: number;
   costUsd: number;
+}
+
+/** Uma conexão como está no banco. O segredo só existe criptografado. */
+export interface ConnectionRow {
+  id: string;
+  provider: string; // openai, groq, compatible
+  name: string;
+  configEncrypted: string;
+  configHint: Record<string, unknown>; // o que pode aparecer na tela
+  enabled: boolean;
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export interface Workspace {
+  name: string;
+  credits: number;
+  tasksUsed: number;
+  tasksLimit: number;
 }
 
 export interface Store {
@@ -58,7 +79,7 @@ export interface Store {
   markWebhookMessage(messageId: string): Promise<boolean>;
 
   // --- custo ---
-  saveUsage(conversationId: string, records: (UsageRecord & { costUsd: number })[]): Promise<void>;
+  saveUsage(conversationId: string | null, records: (UsageRecord & { costUsd: number })[]): Promise<void>;
   usageReport(granularity: 'hour' | 'day'): Promise<UsageRow[]>;
 
   // --- assistentes ---
@@ -74,4 +95,17 @@ export interface Store {
   getRecord(id: number): Promise<TableRecord | null>;
   insertRecord(collection: string, data: Record<string, unknown>, manual: string[], cells: Record<string, CellInfo>): Promise<TableRecord>;
   updateRecord(id: number, data: Record<string, unknown>, manual: string[], cells: Record<string, CellInfo>): Promise<TableRecord>;
+
+  // --- conexões (credenciais do workspace) ---
+  listConnections(): Promise<ConnectionRow[]>;
+  createConnection(c: Pick<ConnectionRow, 'provider' | 'name' | 'configEncrypted' | 'configHint'>): Promise<ConnectionRow>;
+  updateConnection(id: string, patch: Partial<Pick<ConnectionRow, 'name' | 'configEncrypted' | 'configHint' | 'enabled'>>): Promise<void>;
+  /** Marca como padrão e desmarca as outras do mesmo provedor. */
+  setDefaultConnection(id: string): Promise<void>;
+  deleteConnection(id: string): Promise<void>;
+
+  // --- workspace: créditos e tasks ---
+  getWorkspace(): Promise<Workspace>;
+  chargeWorkspace(credits: number, tasks: number): Promise<Workspace>;
+  setWorkspaceCredits(credits: number): Promise<Workspace>;
 }

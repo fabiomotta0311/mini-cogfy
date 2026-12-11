@@ -120,3 +120,38 @@ CREATE TABLE IF NOT EXISTS records (
   cells      jsonb NOT NULL DEFAULT '{}',  -- status de cada célula no último cálculo
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- =====================================================================
+-- Parte 3: conexões (credenciais por workspace), créditos e tasks.
+-- =====================================================================
+
+-- Conexão = uma credencial com nome, como "Indigo Hive" na OpenAI.
+-- O segredo (chave de API) fica CRIPTOGRAFADO (AES-256-GCM) em config_encrypted.
+-- config_hint guarda só o que pode aparecer na tela: modelo, URL, últimos 4 caracteres.
+CREATE TABLE IF NOT EXISTS connections (
+  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  provider         text NOT NULL,           -- openai, groq, compatible, demo
+  name             text NOT NULL UNIQUE,
+  config_encrypted text NOT NULL,
+  config_hint      jsonb NOT NULL DEFAULT '{}',
+  enabled          boolean NOT NULL DEFAULT true,
+  is_default       boolean NOT NULL DEFAULT false,
+  created_at       timestamptz NOT NULL DEFAULT now()
+);
+-- No máximo uma conexão padrão por provedor (índice único parcial).
+CREATE UNIQUE INDEX IF NOT EXISTS connections_one_default ON connections (provider) WHERE is_default;
+
+-- Custo por conexão: cada chamada registra qual conexão atendeu.
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS connection_id uuid;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS connection_name text;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS credits int NOT NULL DEFAULT 0;
+
+-- O workspace (um só, neste projeto): saldo de créditos e contagem de tasks.
+CREATE TABLE IF NOT EXISTS workspace (
+  id          int PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  name        text NOT NULL DEFAULT 'Clínica Exemplo',
+  credits     bigint NOT NULL DEFAULT 100000,
+  tasks_used  int NOT NULL DEFAULT 0,
+  tasks_limit int NOT NULL DEFAULT 100000
+);
+INSERT INTO workspace (id) VALUES (1) ON CONFLICT DO NOTHING;

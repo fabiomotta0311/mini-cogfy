@@ -43,6 +43,13 @@ export async function runTurn(
   if (ctx.usage.length) {
     await store.saveUsage(ctx.conversationId, ctx.usage.map((u) => ({ ...u, costUsd: costUsd(u.model, u.inputTokens, u.outputTokens) })));
   }
+  // Cobrança do workspace: os créditos das chamadas ao modelo + 1 task por rodada.
+  // Rodada barrada antes do modelo (rate limit, sem créditos, atendente humano) não conta task.
+  if (ctx.usage.length) {
+    const credits = ctx.usage.reduce((sum, u) => sum + u.credits, 0);
+    const workspace = await store.chargeWorkspace(credits, 1);
+    events.emit(null, 'workspace', workspace);
+  }
   events.emit(ctx.conversationId, 'trace', { messageId });
   return { messageId, reply: ctx.reply ?? '', ctx };
 }

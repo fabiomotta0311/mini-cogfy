@@ -3,7 +3,7 @@
 //
 // Pilha completa (de cima para baixo = ida):
 //
-//   errorHandler → persist → humanGate → rateLimit          ← parte "fixa" (só na pilha de fora)
+//   errorHandler → persist → humanGate → rateLimit → credits ← parte "fixa" (só na pilha de fora)
 //   assistant:<id>                                           ← daqui para baixo é do assistente
 //   transcribe · speaker · followUp                          ← áudio na ida, voz e follow-up na volta
 //   reply(...) · instructions · instructions(nome)
@@ -52,7 +52,7 @@ export class AssistantRuntime {
     if (cached?.key === key) return cached;
 
     const inner = await this.innerMiddlewares(config);
-    const fixed = [mw.errorHandler(), mw.persist(), mw.humanGate(), mw.rateLimit({ perMinute: config.rateLimitPerMinute, hits: this.rateHits })];
+    const fixed = [mw.errorHandler(), mw.persist(), mw.humanGate(), mw.rateLimit({ perMinute: config.rateLimitPerMinute, hits: this.rateHits }), mw.credits()];
     const entry = { key, outer: compose([...fixed, ...inner]), inner: compose(inner), names: [...fixed, ...inner].map((m) => m.name) };
     this.cache.set(assistantId, entry);
     return entry;

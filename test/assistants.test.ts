@@ -43,7 +43,7 @@ describe('pilha montada a partir dos plugins', () => {
   it('a triagem tem a parte fixa e depois os middlewares de cada plugin, na ordem', async () => {
     const { runtime } = await world();
     const names = await runtime.describe('triagem');
-    expect(names.slice(0, 5)).toEqual(['errorHandler', 'persist', 'humanGate', 'rateLimit', 'assistant:triagem']);
+    expect(names.slice(0, 6)).toEqual(['errorHandler', 'persist', 'humanGate', 'rateLimit', 'credits', 'assistant:triagem']);
     expect(names).toContain('routingAgents');
     expect(names.indexOf('standaloneQuestion')).toBeLessThan(names.indexOf('retrieval(postgres)'));
     expect(names.at(-1)).toBe('fallback');

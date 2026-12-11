@@ -2,7 +2,7 @@
 
 import pg from 'pg';
 import { sql } from './sql';
-import type { Store, StoredMessage, FaqRow, UsageRow } from './store';
+import type { Store, StoredMessage, FaqRow, UsageRow, ConnectionRow, Workspace } from './store';
 import type { ChatMessage, Conversation, ConversationStatus, TraceStep, UsageRecord } from '../engine/types';
 import type { AssistantConfig } from '../assistants/schema';
 import type { Collection, TableRecord, CellInfo } from '../tables/types';
@@ -174,26 +174,30 @@ export class PgStore implements Store {
 
   // ---------------- custo ----------------
 
-  async saveUsage(conversationId: string, records: (UsageRecord & { costUsd: number })[]) {
+  async saveUsage(conversationId: string | null, records: (UsageRecord & { costUsd: number })[]) {
     for (const r of records) {
       await this.pool.query(sql`
-        INSERT INTO llm_usage (conversation_id, provider, model, purpose, input_tokens, output_tokens, cost_usd)
-        VALUES (${conversationId}, ${r.provider}, ${r.model}, ${r.purpose}, ${r.inputTokens}, ${r.outputTokens}, ${r.costUsd})`);
+        INSERT INTO llm_usage (conversation_id, provider, model, purpose, input_tokens, output_tokens, cost_usd,
+                               connection_id, connection_name, credits)
+        VALUES (${conversationId}, ${r.provider}, ${r.model}, ${r.purpose}, ${r.inputTokens}, ${r.outputTokens}, ${r.costUsd},
+                ${r.connectionId ?? null}, ${r.connectionName ?? null}, ${r.credits})`);
     }
   }
 
   async usageReport(granularity: 'hour' | 'day'): Promise<UsageRow[]> {
     const { rows } = await this.pool.query(sql`
       SELECT date_trunc(${granularity}, created_at) AS bucket, provider, model,
+             coalesce(connection_name, '.env') AS connection,
              count(*)::int AS calls, sum(input_tokens)::int AS input_tokens,
-             sum(output_tokens)::int AS output_tokens, sum(cost_usd)::float AS cost_usd
+             sum(output_tokens)::int AS output_tokens, sum(cost_usd)::float AS cost_usd,
+             sum(credits)::int AS credits
       FROM llm_usage
-      GROUP BY 1, 2, 3
+      GROUP BY 1, 2, 3, 4
       ORDER BY 1 DESC, 2
       LIMIT 200`);
     return rows.map((r) => ({
-      bucket: new Date(r.bucket).toISOString(), provider: r.provider, model: r.model, calls: r.calls,
-      inputTokens: r.input_tokens, outputTokens: r.output_tokens, costUsd: r.cost_usd,
+      bucket: new Date(r.bucket).toISOString(), provider: r.provider, model: r.model, connection: r.connection,
+      calls: r.calls, inputTokens: r.input_tokens, outputTokens: r.output_tokens, costUsd: r.cost_usd, credits: r.credits,
     }));
   }
 
@@ -258,4 +262,83 @@ export class PgStore implements Store {
       WHERE id = ${id} RETURNING *`);
     return rowToRecord(rows[0]);
   }
+
+  // ---------------- conexões ----------------
+
+  async listConnections() {
+    const { rows } = await this.pool.query(sql`SELECT * FROM connections ORDER BY provider, created_at`);
+    return rows.map(rowToConnection);
+  }
+
+  async createConnection(c: Pick<ConnectionRow, 'provider' | 'name' | 'configEncrypted' | 'configHint'>) {
+    const { rows } = await this.pool.query(sql`
+      INSERT INTO connections (provider, name, config_encrypted, config_hint)
+      VALUES (${c.provider}, ${c.name}, ${c.configEncrypted}, ${JSON.stringify(c.configHint)}::jsonb)
+      RETURNING *`);
+    return rowToConnection(rows[0]);
+  }
+
+  async updateConnection(id: string, patch: Partial<Pick<ConnectionRow, 'name' | 'configEncrypted' | 'configHint' | 'enabled'>>) {
+    // coalesce: o que não veio no patch continua igual.
+    await this.pool.query(sql`
+      UPDATE connections SET
+        name             = coalesce(${patch.name ?? null}, name),
+        config_encrypted = coalesce(${patch.configEncrypted ?? null}, config_encrypted),
+        config_hint      = coalesce(${patch.configHint ? JSON.stringify(patch.configHint) : null}::jsonb, config_hint),
+        enabled          = coalesce(${patch.enabled ?? null}::boolean, enabled)
+      WHERE id = ${id}`);
+  }
+
+  async setDefaultConnection(id: string) {
+    // Duas atualizações numa transação: o índice único parcial garante uma só padrão por provedor.
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(sql`
+        UPDATE connections SET is_default = false
+        WHERE provider = (SELECT provider FROM connections WHERE id = ${id}) AND is_default`);
+      await client.query(sql`UPDATE connections SET is_default = true WHERE id = ${id}`);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async deleteConnection(id: string) {
+    await this.pool.query(sql`DELETE FROM connections WHERE id = ${id}`);
+  }
+
+  // ---------------- workspace ----------------
+
+  async getWorkspace() {
+    const { rows } = await this.pool.query(sql`SELECT * FROM workspace WHERE id = 1`);
+    return rowToWorkspace(rows[0]);
+  }
+
+  async chargeWorkspace(credits: number, tasks: number) {
+    // Débito atômico no banco: duas rodadas ao mesmo tempo não se atropelam.
+    const { rows } = await this.pool.query(sql`
+      UPDATE workspace SET credits = credits - ${credits}, tasks_used = tasks_used + ${tasks}
+      WHERE id = 1 RETURNING *`);
+    return rowToWorkspace(rows[0]);
+  }
+
+  async setWorkspaceCredits(credits: number) {
+    const { rows } = await this.pool.query(sql`UPDATE workspace SET credits = ${credits} WHERE id = 1 RETURNING *`);
+    return rowToWorkspace(rows[0]);
+  }
+}
+
+function rowToConnection(r: any): ConnectionRow {
+  return {
+    id: r.id, provider: r.provider, name: r.name, configEncrypted: r.config_encrypted, configHint: r.config_hint,
+    enabled: r.enabled, isDefault: r.is_default, createdAt: new Date(r.created_at).toISOString(),
+  };
+}
+
+function rowToWorkspace(r: any): Workspace {
+  return { name: r.name, credits: Number(r.credits), tasksUsed: r.tasks_used, tasksLimit: r.tasks_limit };
 }

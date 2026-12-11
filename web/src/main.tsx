@@ -10,6 +10,7 @@ import { AssistantsPage } from './pages/Assistants';
 import { InboxPage } from './pages/Inbox';
 import { UsagePage } from './pages/Usage';
 import { TablesPage } from './pages/Tables';
+import { ConnectionsPage } from './pages/Connections';
 
 const router = createBrowserRouter([
   {
@@ -20,6 +21,7 @@ const router = createBrowserRouter([
       { path: '/atendimento', element: <InboxPage /> },
       { path: '/custos', element: <UsagePage /> },
       { path: '/tabelas', element: <TablesPage /> },
+      { path: '/conexoes', element: <ConnectionsPage /> },
     ],
   },
 ]);

@@ -1,7 +1,7 @@
 // Store em memória: mesma interface do PgStore, sem banco. Usado nos testes.
 
 import { randomUUID } from 'node:crypto';
-import type { Store, StoredMessage, FaqRow, UsageRow } from './store';
+import type { Store, StoredMessage, FaqRow, UsageRow, ConnectionRow, Workspace } from './store';
 import type { ChatMessage, Contact, Conversation, ConversationStatus, TraceStep, UsageRecord } from '../engine/types';
 import type { AssistantConfig } from '../assistants/schema';
 import type { Collection, TableRecord, CellInfo } from '../tables/types';
@@ -14,7 +14,9 @@ export class MemoryStore implements Store {
   messages = new Map<string, StoredMessage[]>();
   traces = new Map<string, TraceStep[]>();
   webhookIds = new Set<string>();
-  usage: (UsageRecord & { costUsd: number; conversationId: string; createdAt: Date })[] = [];
+  usage: (UsageRecord & { costUsd: number; conversationId: string | null; createdAt: Date })[] = [];
+  connections: ConnectionRow[] = [];
+  workspace: Workspace = { name: 'Clínica Exemplo', credits: 100_000, tasksUsed: 0, tasksLimit: 100_000 };
   assistants = new Map<string, AssistantConfig>();
   collections = new Map<string, Collection>();
   records: TableRecord[] = [];
@@ -115,7 +117,7 @@ export class MemoryStore implements Store {
     return true;
   }
 
-  async saveUsage(conversationId: string, records: (UsageRecord & { costUsd: number })[]) {
+  async saveUsage(conversationId: string | null, records: (UsageRecord & { costUsd: number })[]) {
     this.usage.push(...records.map((r) => ({ ...r, conversationId, createdAt: new Date() })));
   }
 
@@ -125,12 +127,14 @@ export class MemoryStore implements Store {
       const d = new Date(u.createdAt);
       d.setUTCMinutes(0, 0, 0);
       if (granularity === 'day') d.setUTCHours(0);
-      const key = `${d.toISOString()}|${u.provider}|${u.model}`;
-      const row = rows.get(key) ?? { bucket: d.toISOString(), provider: u.provider, model: u.model, calls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 };
+      const connection = u.connectionName ?? '.env';
+      const key = `${d.toISOString()}|${u.provider}|${u.model}|${connection}`;
+      const row = rows.get(key) ?? { bucket: d.toISOString(), provider: u.provider, model: u.model, connection, calls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, credits: 0 };
       row.calls++;
       row.inputTokens += u.inputTokens;
       row.outputTokens += u.outputTokens;
       row.costUsd += u.costUsd;
+      row.credits += u.credits;
       rows.set(key, row);
     }
     return [...rows.values()];
@@ -178,5 +182,49 @@ export class MemoryStore implements Store {
     const rec = this.records.find((r) => r.id === id)!;
     Object.assign(rec, { data, manual, cells, updatedAt: new Date().toISOString() });
     return rec;
+  }
+
+  // ---------------- conexões ----------------
+
+  async listConnections() {
+    return this.connections.map((c) => ({ ...c }));
+  }
+
+  async createConnection(c: Pick<ConnectionRow, 'provider' | 'name' | 'configEncrypted' | 'configHint'>) {
+    if (this.connections.some((x) => x.name === c.name)) throw new Error('já existe uma conexão com esse nome');
+    const row: ConnectionRow = { ...c, id: randomUUID(), enabled: true, isDefault: false, createdAt: new Date().toISOString() };
+    this.connections.push(row);
+    return { ...row };
+  }
+
+  async updateConnection(id: string, patch: Partial<Pick<ConnectionRow, 'name' | 'configEncrypted' | 'configHint' | 'enabled'>>) {
+    Object.assign(this.connections.find((c) => c.id === id) ?? {}, patch);
+  }
+
+  async setDefaultConnection(id: string) {
+    const target = this.connections.find((c) => c.id === id);
+    if (!target) return;
+    for (const c of this.connections) if (c.provider === target.provider) c.isDefault = c.id === id;
+  }
+
+  async deleteConnection(id: string) {
+    this.connections = this.connections.filter((c) => c.id !== id);
+  }
+
+  // ---------------- workspace ----------------
+
+  async getWorkspace() {
+    return { ...this.workspace };
+  }
+
+  async chargeWorkspace(credits: number, tasks: number) {
+    this.workspace.credits -= credits;
+    this.workspace.tasksUsed += tasks;
+    return { ...this.workspace };
+  }
+
+  async setWorkspaceCredits(credits: number) {
+    this.workspace.credits = credits;
+    return { ...this.workspace };
   }
 }
